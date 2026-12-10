@@ -1,27 +1,27 @@
+/**
+ * ⚠️ SHARED CORE FILE — TEAM COORDINATION REQUIRED
+ * Root router wiring DBSense Business and DBSense AI.
+ * Avoid editing here for feature work; add routes inside `apps/business/routes.jsx` or `apps/ai/routes.jsx`.
+ * Before modifying this file, WARN your teammates and confirm no one else is editing it.
+ */
 import React from 'react'
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
-import Navbar from './components/Navbar'
-import AppLayout from './components/AppLayout'
-import Landing from './pages/Landing'
-import Upload from './pages/Upload'
-import Processing from './pages/Processing'
-import BusinessIntel from './pages/BusinessIntel'
-import TargetAnalysis from './pages/TargetAnalysis'
-import SchemaExplorer from './pages/SchemaExplorer'
-import QualityMetrics from './pages/QualityMetrics'
-import DataExplorer from './pages/DataExplorer'
-import Insights from './pages/Insights'
-import RAGKnowledge from './pages/RAGKnowledge'
-import Clustering from './pages/Clustering'
-import DatasetInfo from './pages/DatasetInfo'
-import ModelLab from './pages/ModelLab'
-import Architecture from './pages/Architecture'
-import Team from './pages/Team'
+import { BrowserRouter as Router, Routes, Route } from 'react-router-dom'
 import { AnimatePresence } from 'framer-motion'
-import { ServerStatusProvider } from './context/ServerStatusContext'
-import DebugMenu from './components/DebugMenu'
+import Navbar from './shared/components/Navbar'
+import DebugMenu from './shared/components/DebugMenu'
+import { ServerStatusProvider } from './shared/context/ServerStatusContext'
+import { useAppVersion, APP_VERSIONS } from './shared/config/appVersion'
+import Upload from './shared/pages/Upload'
+import Processing from './shared/pages/Processing'
+import Architecture from './shared/pages/Architecture'
+import Team from './shared/pages/Team'
+import UnifiedLanding from './shared/pages/UnifiedLanding'
+import { renderBusinessRoutes } from './apps/business/routes'
+import { renderAiRoutes } from './apps/ai/routes'
 
 export default function App() {
+  const { version } = useAppVersion()
+
   return (
     <ServerStatusProvider>
       <Router>
@@ -30,27 +30,21 @@ export default function App() {
           <DebugMenu />
           <AnimatePresence mode="wait">
             <Routes>
-              {/* Public Routes */}
-              <Route path="/" element={<Landing />} />
+              {/* Shared Public Routes */}
               <Route path="/upload" element={<Upload />} />
               <Route path="/processing" element={<Processing />} />
               <Route path="/architecture" element={<Architecture />} />
               <Route path="/team" element={<Team />} />
 
-              {/* Dashboard Redirect */}
-              <Route path="/dashboard" element={<Navigate to="/business-intel" replace />} />
-
-              {/* App Layout Routes (Require Authentication/Database) */}
-              <Route path="/business-intel" element={<AppLayout><BusinessIntel /></AppLayout>} />
-              <Route path="/dataset-info" element={<AppLayout><DatasetInfo /></AppLayout>} />
-              <Route path="/model-lab" element={<AppLayout><ModelLab /></AppLayout>} />
-              <Route path="/target-analysis" element={<AppLayout><TargetAnalysis /></AppLayout>} />
-              <Route path="/schema-explorer" element={<AppLayout><SchemaExplorer /></AppLayout>} />
-              <Route path="/quality-metrics" element={<AppLayout><QualityMetrics /></AppLayout>} />
-              <Route path="/data-explorer" element={<AppLayout><DataExplorer /></AppLayout>} />
-              <Route path="/insights" element={<AppLayout><Insights /></AppLayout>} />
-              <Route path="/rag-knowledge" element={<AppLayout><RAGKnowledge /></AppLayout>} />
-              <Route path="/clustering" element={<AppLayout><Clustering /></AppLayout>} />
+              {/* Version-Specific Routes */}
+              {version === APP_VERSIONS.BUSINESS && renderBusinessRoutes()}
+              {version === APP_VERSIONS.AI && renderAiRoutes()}
+              {!version && (
+                <>
+                  <Route path="/" element={<UnifiedLanding />} />
+                  <Route path="*" element={<UnifiedLanding />} />
+                </>
+              )}
             </Routes>
           </AnimatePresence>
         </div>

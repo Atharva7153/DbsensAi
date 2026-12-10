@@ -1,3 +1,6 @@
+# [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+# Used by BOTH DBSense Business and DBSense AI.
+# STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
 """
 Shared LLM Factory for DBSense AI Layer.
 Centralizes Groq and local Ollama/OpenAI-compatible gateway configuration,

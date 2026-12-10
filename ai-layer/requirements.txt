@@ -15,3 +15,5 @@ pandas
 scikit-learn
 langchain-openai
 fastembed
+pymongo
+dnspython

@@ -1,3 +1,6 @@
+# [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+# Used by BOTH DBSense Business and DBSense AI.
+# STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
 """
 Shared Database & Identifier Safety Helpers for DBSense AI Layer.
 Provides workspace-isolated SQLite resolution, safe SQLAlchemy engine construction,
@@ -7,6 +10,7 @@ and strict table/column identifier validation to prevent SQL injection.
 import os
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus
 import pandas as pd
 from sqlalchemy import create_engine, inspect, text
 
@@ -42,8 +46,8 @@ def build_engine_from_config(db_config: Optional[Dict[str, Any]] = None, workspa
 
     host = str(cfg.get("host", "localhost"))
     dbname = str(cfg.get("dbName", ""))
-    user = str(cfg.get("username", ""))
-    password = str(cfg.get("password", ""))
+    user = quote_plus(str(cfg.get("username", ""))) if cfg.get("username") else ""
+    password = quote_plus(str(cfg.get("password", ""))) if cfg.get("password") else ""
 
     if "://" in host:
         return create_engine(host)
@@ -56,6 +60,49 @@ def build_engine_from_config(db_config: Optional[Dict[str, Any]] = None, workspa
     return create_engine(f"{driver}://{user}:{password}@{host}:{port}/{dbname}")
 
 
+def _build_mongo_url(cfg: Dict[str, Any]) -> str:
+    host = str(cfg.get("host") or "mongodb://localhost:27017").strip()
+    user = quote_plus(str(cfg.get("username") or "")) if cfg.get("username") else ""
+    password = quote_plus(str(cfg.get("password") or "")) if cfg.get("password") else ""
+
+    if not host.startswith("mongodb"):
+        auth = f"{user}:{password}@" if user else ""
+        return f"mongodb://{auth}{host}"
+    if password and ("<db_password>" in host or "<password>" in host):
+        host = host.replace("<db_password>", password).replace("<password>", password)
+    elif user and "@" not in host:
+        host = re.sub(r"^(mongodb(?:\+srv)?://)", rf"\1{user}:{password}@", host, flags=re.IGNORECASE)
+    return host
+
+
+def _load_mongo_dataframe(
+    collection_name: str,
+    columns: Optional[List[str]],
+    db_config: Dict[str, Any],
+    row_limit: int,
+) -> pd.DataFrame:
+    from pymongo import MongoClient
+
+    mongo_url = _build_mongo_url(db_config)
+    db_name = db_config.get("dbName") or "test"
+    client = MongoClient(mongo_url, serverSelectionTimeoutMS=5000)
+    try:
+        mdb = client[db_name]
+        docs = list(mdb[collection_name].find().limit(int(row_limit)))
+        cleaned = []
+        for doc in docs:
+            row = {k: (str(v) if k == "_id" else v) for k, v in doc.items()}
+            cleaned.append(row)
+        df = pd.DataFrame(cleaned)
+        if columns and not df.empty:
+            keep = [c for c in columns if c in df.columns]
+            if keep:
+                df = df[keep]
+        return df
+    finally:
+        client.close()
+
+
 def load_dataframe_safely(
     table_name: Optional[str] = None,
     columns: Optional[List[str]] = None,
@@ -65,9 +112,22 @@ def load_dataframe_safely(
     row_limit: int = 50000,
 ) -> pd.DataFrame:
     """
-    Load a DataFrame either from inline `data` or safely from SQL using SQLAlchemy inspector validation.
+    Load a DataFrame either from inline `data` or safely from SQL/MongoDB.
     """
     if table_name:
+        cfg = db_config or {}
+        db_type = str(cfg.get("dbType", "")).lower()
+        host_val = str(cfg.get("host", "")).lower()
+        if "mongo" in db_type or host_val.startswith("mongodb"):
+            try:
+                df = _load_mongo_dataframe(table_name, columns, cfg, row_limit)
+                if not df.empty:
+                    return df
+            except Exception:
+                if data:
+                    return pd.DataFrame(data).head(row_limit)
+                raise
+
         engine = build_engine_from_config(db_config, workspace_id=workspace_id)
         try:
             inspector = inspect(engine)

@@ -1,3 +1,8 @@
+/**
+ * [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+ * Used by BOTH DBSense Business and DBSense AI.
+ * STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
+ */
 import express from 'express'
 import multer from 'multer'
 import fs from 'fs'
@@ -117,7 +122,7 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
       // ----------------------------------------------------
       let aiConfig = { kpis: [], charts: [] };
 
-      if (process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true') {
+      if (process.env.GROQ_API_KEY || req.headers?.['x-groq-api-key'] || process.env.USE_LOCAL_LLM === 'true') {
         const filteredColumns = columns.filter(c => !/(^id$|_id$)/i.test(c.name));
         const columnsInfo = filteredColumns.map(c => `${c.name} (${c.type})`).join(', ');
         const sampleData = JSON.stringify(data.slice(0, 3));
@@ -477,7 +482,7 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
     // ──────────────────────────────────────────────────────────────────
     let aiConfig = { kpis: [], charts: [] }
 
-    if ((process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true') && parsed.tables.length > 0) {
+    if ((process.env.GROQ_API_KEY || req.headers?.['x-groq-api-key'] || process.env.USE_LOCAL_LLM === 'true') && parsed.tables.length > 0) {
       const schemaDescription = parsed.tables.map(t => {
         const cols = (t.columns || []).filter(c => !/(^id$|_id$)/i.test(c.name)).map(c => `${c.name} (${c.type || 'TEXT'})`).join(', ')
         return `Table ${t.name}: ${cols}`

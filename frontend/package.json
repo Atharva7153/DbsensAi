@@ -4,7 +4,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:business": "vite --mode business",
+    "dev:ai": "vite --mode ai",
     "build": "vite build",
+    "build:business": "vite build --mode business",
+    "build:ai": "vite build --mode ai",
     "preview": "vite preview",
     "lint": "eslint . --ext .js,.jsx"
   },

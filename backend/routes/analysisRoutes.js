@@ -1,3 +1,8 @@
+/**
+ * [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+ * Used by BOTH DBSense Business and DBSense AI.
+ * STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
+ */
 import express from 'express'
 import axios from 'axios'
 import { dbAll, getWorkspaceDbPath } from '../config/database.js'
@@ -458,7 +463,7 @@ router.post('/api/generate-chart', async (req, res) => {
     }
 
     // If natural language prompt is given and LLM key/local LLM exists, use LLM to infer chart config
-    if (prompt && (process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true')) {
+    if (prompt && (process.env.GROQ_API_KEY || req.headers?.['x-groq-api-key'] || process.env.USE_LOCAL_LLM === 'true')) {
       const filteredKeys = Object.keys(cleanData[0] || {}).filter(c => !/(^id$|_id$)/i.test(c))
       const columnsInfo = colNames.length > 0 ? colNames.join(', ') : filteredKeys.join(', ')
       const sample = isSynthetic ? '(schema-only upload, no INSERT INTO rows in SQL dump)' : JSON.stringify(cleanData.slice(0, 3))

@@ -1,3 +1,8 @@
+/**
+ * [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+ * Used by BOTH DBSense Business and DBSense AI.
+ * STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
+ */
 import knex from 'knex'
 import { MongoClient } from 'mongodb'
 
@@ -6,19 +11,34 @@ import { MongoClient } from 'mongodb'
  * @param {Object} config - { dbType, host, dbName, username, password, port, filename }
  * @returns {Promise<Object>} Connection result
  */
+function buildMongoUrl({ host, username, password }) {
+  let mongoUrl = String(host || 'mongodb://localhost:27017').trim()
+  const safeUser = username ? encodeURIComponent(username) : ''
+  const safePass = password ? encodeURIComponent(password) : ''
+
+  if (!mongoUrl.startsWith('mongodb')) {
+    return `mongodb://${safeUser ? `${safeUser}:${safePass}@` : ''}${mongoUrl}`
+  }
+
+  if (safePass && (mongoUrl.includes('<db_password>') || mongoUrl.includes('<password>'))) {
+    mongoUrl = mongoUrl.replace('<db_password>', safePass).replace('<password>', safePass)
+  } else if (safeUser && !mongoUrl.includes('@')) {
+    mongoUrl = mongoUrl.replace(/^(mongodb(?:\+srv)?:\/\/)/i, `$1${safeUser}:${safePass}@`)
+  }
+  return mongoUrl
+}
+
 export async function testDatabaseConnection(config) {
   const startTime = Date.now()
   let client = null
+  let clientType = ''
 
   try {
-    const { dbType, host, dbName, username, password, filename } = config
-    const clientType = normalizeClientType(dbType)
+    const { dbType, host, dbName, username, password, filename } = config || {}
+    clientType = normalizeClientType(dbType)
 
     if (clientType === 'mongodb') {
-      let mongoUrl = host || 'mongodb://localhost:27017'
-      if (!mongoUrl.startsWith('mongodb')) {
-          mongoUrl = `mongodb://${username ? username + ':' + password + '@' : ''}${host}`
-      }
+      const mongoUrl = buildMongoUrl({ host, username, password })
       client = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 5000 })
       await client.connect()
       await client.db(dbName || 'admin').command({ ping: 1 })
@@ -68,10 +88,7 @@ export async function extractDatabaseSchema(config) {
     let relationships = []
 
     if (clientType === 'mongodb') {
-      let mongoUrl = host || 'mongodb://localhost:27017'
-      if (!mongoUrl.startsWith('mongodb')) {
-          mongoUrl = `mongodb://${username ? username + ':' + password + '@' : ''}${host}`
-      }
+      const mongoUrl = buildMongoUrl({ host, username, password })
       mongoClient = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 5000 })
       await mongoClient.connect()
       tables = await extractMongoSchema(mongoClient, dbName)

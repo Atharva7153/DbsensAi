@@ -1,0 +1,8 @@
+Read and strictly follow `AGENTS.md` in the repository root before editing any file.
+
+Key rules:
+1. DBSense is segregated into two isolated apps:
+   - DBSense Business: `frontend/src/apps/business/**` and `backend/routes/business/**`
+   - DBSense AI: `frontend/src/apps/ai/**`, `backend/routes/ai/**`, `ai-layer/eda_router.py`, `ai-layer/ml_router.py`, `ai-layer/benchmark_router.py`, `ai-layer/agents/**`
+2. NEVER cross-edit the other team's folder.
+3. MANDATORY WARNING RULE: If any task requires modifying a Shared Core file (`frontend/src/shared/**`, `frontend/src/App.jsx`, `frontend/vite.config.js`, `backend/server.js`, `backend/config/**`, `backend/lib/**`, `backend/services/**`, `backend/routes/*.js`, `ai-layer/main.py`, `ai-layer/context.py`, `ai-layer/db_utils.py`, `ai-layer/llm_factory.py`, `package.json`), STOP and WARN the user first with the exact file path(s) so they can notify their teammates before you proceed.

@@ -3,6 +3,8 @@ Schema Agent for DBSense AI
 Responsible for extracting and analyzing database schema.
 """
 
+import re
+from urllib.parse import quote_plus
 from sqlalchemy import create_engine, inspect, text
 from db_utils import resolve_workspace_sqlite_path
 
@@ -21,8 +23,8 @@ class SchemaAgent:
         db_type = str(config.get("dbType", "postgresql")).lower()
         host = str(config.get("host", "localhost"))
         db_name = str(config.get("dbName", ""))
-        user = str(config.get("username", ""))
-        password = str(config.get("password", ""))
+        user = quote_plus(str(config.get("username", ""))) if config.get("username") else ""
+        password = quote_plus(str(config.get("password", ""))) if config.get("password") else ""
         filename = str(config.get("filename", ""))
         workspace_id = config.get("workspaceId")
 
@@ -46,16 +48,20 @@ class SchemaAgent:
         except ImportError as exc:
             raise RuntimeError("pymongo is required for MongoDB schema extraction in the AI layer.") from exc
 
-        host = config.get("host") or "mongodb://localhost:27017"
+        host = str(config.get("host") or "mongodb://localhost:27017").strip()
         db_name = config.get("dbName") or "test"
-        username = config.get("username") or ""
-        password = config.get("password") or ""
+        username = quote_plus(str(config.get("username") or "")) if config.get("username") else ""
+        password = quote_plus(str(config.get("password") or "")) if config.get("password") else ""
 
-        if not str(host).startswith("mongodb"):
+        if not host.startswith("mongodb"):
             auth = f"{username}:{password}@" if username else ""
             mongo_url = f"mongodb://{auth}{host}"
         else:
             mongo_url = host
+            if password and ("<db_password>" in mongo_url or "<password>" in mongo_url):
+                mongo_url = mongo_url.replace("<db_password>", password).replace("<password>", password)
+            elif username and "@" not in mongo_url:
+                mongo_url = re.sub(r"^(mongodb(?:\+srv)?://)", rf"\1{username}:{password}@", mongo_url, flags=re.IGNORECASE)
 
         client = MongoClient(mongo_url, serverSelectionTimeoutMS=5000)
         try:

@@ -10,6 +10,8 @@
   "scripts": {
     "frontend:install": "cd frontend && npm install",
     "frontend:dev": "cd frontend && npm run dev",
+    "frontend:business": "cd frontend && npm run dev:business",
+    "frontend:ai": "cd frontend && npm run dev:ai",
     "frontend:build": "cd frontend && npm run build",
     "backend:install": "cd backend && npm install",
     "backend:dev": "cd backend && npm run dev",
@@ -21,7 +23,11 @@
     "install:all": "npm run frontend:install && npm run backend:install && npm run ai:install",
     "install:all:win": "npm run frontend:install && npm run backend:install && npm run ai:install:win",
     "dev": "concurrently \"npm run frontend:dev\" \"npm run backend:dev\" \"npm run ai:dev\"",
-    "dev:win": "concurrently \"npm run frontend:dev\" \"npm run backend:dev\" \"npm run ai:dev:win\""
+    "dev:win": "concurrently \"npm run frontend:dev\" \"npm run backend:dev\" \"npm run ai:dev:win\"",
+    "dev:business": "concurrently \"npm run frontend:business\" \"npm run backend:dev\" \"npm run ai:dev\"",
+    "dev:business:win": "concurrently \"npm run frontend:business\" \"npm run backend:start\" \"npm run ai:dev:win\"",
+    "dev:ai": "concurrently \"npm run frontend:ai\" \"npm run backend:dev\" \"npm run ai:dev\"",
+    "dev:ai:win": "concurrently \"npm run frontend:ai\" \"npm run backend:start\" \"npm run ai:dev:win\""
   },
   "devDependencies": {
     "concurrently": "^8.2.2"

@@ -1,3 +1,8 @@
+/**
+ * [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
+ * Used by BOTH DBSense Business and DBSense AI.
+ * STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
+ */
 import express from 'express'
 import crypto from 'crypto'
 import {
