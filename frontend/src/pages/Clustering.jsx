@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Network, Sparkles, ChevronDown, CheckSquare, Square, BarChart2, Maximize2, Minimize2, Lightbulb } from 'lucide-react'
-import { loadAnalysis, DATASETS } from '../lib/analysisState'
+import { loadAnalysis, DATASETS, isCustomDatasetKey } from '../lib/analysisState'
 import { apiPost } from '../lib/apiClient'
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 
@@ -11,7 +11,7 @@ export default function Clustering() {
   const [analysis] = useState(() => loadAnalysis())
   const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
   
-  const isCustom = currentDatasetKey === 'Custom CSV' || currentDatasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(currentDatasetKey)
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
   const allTables = useMemo(() => analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [], [analysis, datasetMeta])
   
@@ -96,10 +96,12 @@ export default function Clustering() {
     }
 
     try {
-      const response = await apiPost('/api/ml/cluster', { 
-        table_name: selectedTableName, 
-        feature_columns: selectedFeatures, 
-        n_clusters: clusterCount 
+      const response = await apiPost('/api/ml/cluster', {
+        table_name: isCustom ? selectedTableName : undefined,
+        data: sampleRows,
+        db_config: analysis.dbConfig || analysis.customData?.dbConfig || undefined,
+        feature_columns: featuresToUse,
+        n_clusters: clusterCount
       })
 
       if (response && response.status < 400 && response.data) {

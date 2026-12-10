@@ -1,6 +1,6 @@
 import React from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { LayoutDashboard, Database, Shield, Sparkles, Brain, LogOut, GitBranch, BarChart3, Activity, Table, Target, Network, TrendingUp, BrainCircuit } from 'lucide-react'
+import { LayoutDashboard, Database, Shield, Sparkles, Brain, LogOut, GitBranch, BarChart3, Activity, Table, Target, Network, TrendingUp, BrainCircuit, Info, Cpu } from 'lucide-react'
 import { clearAnalysis, loadAnalysis } from '../lib/analysisState'
 import { motion } from 'framer-motion'
 
@@ -17,6 +17,8 @@ export default function Sidebar() {
   }
 
   const links = [
+    { name: 'Dataset Info (EDA)', path: '/dataset-info', icon: Info },
+    { name: 'ML Benchmark Lab', path: '/model-lab', icon: Cpu },
     { name: 'Business Intelligence', path: '/business-intel', icon: BarChart3 },
     { name: 'Target Analysis', path: '/target-analysis', icon: Target },
     { name: 'Schema Explorer', path: '/schema-explorer', icon: Database },
@@ -24,7 +26,7 @@ export default function Sidebar() {
     { name: 'Data Explorer', path: '/data-explorer', icon: Table },
     { name: 'Clustering', path: '/clustering', icon: Network },
     { name: 'AI Insights', path: '/insights', icon: Sparkles },
-    { name: 'RAG Knowledge', path: '/rag-knowledge', icon: Brain },
+    { name: 'AI Data Assistant', path: '/rag-knowledge', icon: Brain },
   ]
 
   return (

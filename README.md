@@ -1,153 +1,133 @@
-<div align="center">
+# DBSense AI
 
-# 🚀 DBSense AI
-**Autonomous Database Intelligence & Agentic Data Engineering**
+**Autonomous Database Intelligence, 7-Point EDA, & ML Preprocessing Benchmark Platform**
 
-[![Built for Hackathon](https://img.shields.io/badge/Built_for-Hackathon-ff69b4.svg?style=for-the-badge)]()
-[![React](https://img.shields.io/badge/React-18.2.0-blue.svg?style=for-the-badge&logo=react)]()
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104.1-009688.svg?style=for-the-badge&logo=fastapi)]()
-[![LangGraph](https://img.shields.io/badge/LangGraph-AI-orange.svg?style=for-the-badge)]()
-[![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector_Store-blueviolet.svg?style=for-the-badge)]()
-
-<br/>
-
-### [✨ View Live Demo ✨](https://ffrontend-6dbm.onrender.com/)
-
-</div>
-
-<br/>
-
-> ⚖️ **Note to Judges:** This repository represents our **Hackathon Proof of Concept (PoC) Demo**. Our ultimate vision for DBSense AI is a highly secure, air-gapped deployment utilizing local, privacy-first LLMs (via Ollama). However, to ensure a seamless, high-speed demonstration during the hackathon judging, the current default configuration utilizes **Groq (LLaMA 3 70B)** for cloud inference. The architecture fully supports toggling to local LLMs (and we have built the integration for it) when deployed in a true enterprise production environment.
+DBSense AI connects to your CSV, JSON, SQL dump, SQLite, PostgreSQL, MySQL, or MongoDB data, automatically profiles data health, indexes schema metadata into workspace-isolated ChromaDB vectors, benchmarks Raw vs. Preprocessed ML pipelines with zero data leakage, and lets you ask natural-language questions via read-only Text-to-SQL.
 
 ---
 
-## 🏆 The Inspiration
+## System Architecture
 
-Modern enterprises sit on mountains of data, but extracting actionable intelligence requires a tedious, multi-step pipeline: Data Engineers define schemas, Analysts write complex SQL queries, and Data Scientists train clustering models. It’s a slow, expensive process that bottlenecks critical business decision-making. 
-
-We asked ourselves: ***What if an AI could connect to a raw database and autonomously act as the Data Engineer, the Data Analyst, and the Data Scientist all at once?***
-
----
-
-## 💡 Core Capabilities
-
-DBSense AI is a fully autonomous data intelligence platform. Once connected to a database (MySQL, PostgreSQL, or SQLite), it autonomously executes a multi-step analytical pipeline:
-
-| Feature | Technical Implementation | Value Delivered |
-| :--- | :--- | :--- |
-| **🔍 Auto-Discovery** | Extracts structural DDL and infers missing primary/foreign keys using heuristics. | Generates visual Entity-Relationship (ER) diagrams automatically on the frontend using React Flow & Mermaid.js. |
-| **📉 Quality Audits** | Utilizes `pandas` to calculate standard deviations (σ) and applies a **3-sigma variance rule**. | Pinpoints statistical outliers, negative anomalies, and missing values down to the exact row index *without* relying on expensive/hallucinating LLM math. |
-| **🤖 ML Clustering** | Identifies high-variance columns and executes unsupervised **K-Means Clustering** & **PCA** via `scikit-learn`. | Feeds cluster centroids back to the LLM to auto-generate human-readable business profiles (e.g., "High-Spend Premium Customers"). |
-| **💬 Agentic RAG** | Chunks your database schema into semantic embeddings using **ChromaDB**. | Allows users to chat with their database in natural language with high-fidelity SQL generation, completely eliminating schema hallucination. |
+| Tier | Stack | Role |
+|---|---|---|
+| **Frontend UI** | `React 18`, `Vite`, `TailwindCSS`, `Framer Motion`, `Recharts`, `ReactFlow` | Interactive dashboards for EDA, ML benchmarking, clustering, quality diagnostics, and AI chat (`http://localhost:3000` in dev). |
+| **API Gateway** | `Node.js`, `Express.js`, `Knex.js`, `SQLite3`, `MongoDB` | Handles file uploads (`CSV`, `JSON`, `SQL`, `.db`/`.sqlite`), workspace DB isolation, AES-256-GCM DB credential storage, JWT auth, read-only SQL sanitization, and proxies to Python (`http://localhost:5001`). |
+| **AI & ML Engine** | `Python`, `FastAPI`, `LangGraph`, `Pandas`, `Scikit-learn`, `ChromaDB`, `FastEmbed` | Runs multi-agent profiling, 7-point EDA, leakage-free CV ML benchmarks, K-Means + PCA clustering, and Groq/Ollama LLM synthesis (`http://127.0.0.1:8000`). |
 
 ---
 
-## ⚙️ System Architecture
+## Key Capabilities & Security
 
-We built a highly decoupled 3-tier microservice architecture to isolate the heavy analytical processing from the UI.
-
-| Tier | Tech Stack | Role in the System |
-| :--- | :--- | :--- |
-| **📱 Frontend UI** | `React`, `Vite`, `TailwindCSS`, `Framer Motion`, `Recharts` | A massive Single Page Application featuring 8 distinct BI dashboards (Insights, Schema Explorer, ML Clustering, Quality Metrics). Provides cinematic UI animations and dynamic data plotting. |
-| **🛡️ API Gateway** | `Node.js`, `Express.js`, `Knex.js` | Acts as a secure middleware layer. Terminates database drivers securely, parses incoming SQL/CSV uploads, and proxies heavy analytical requests to the Python engine. |
-| **🧠 AI Brain** | `Python`, `FastAPI`, `LangGraph`, `Scikit-learn` | The core intelligence. Executes deterministic data processing, vector embeddings, and multi-agent LLM orchestration. |
+- **Workspace Isolation:** Every browser session/user gets an isolated SQLite database (`backend/workspaces/<workspaceId>/dbsense.db`) and isolated ChromaDB collection (`dbsense_<workspaceId>`).
+- **Read-Only SQL Safety:** LLM-generated queries allow `SELECT` and `WITH ... SELECT` CTEs, block destructive/meta keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `ATTACH`, `PRAGMA`, `CREATE`, `REPLACE`, etc.), block multi-statement queries, and enforce `LIMIT 200`.
+- **SSRF Protection & Encrypted Credentials:** Custom AI gateway URLs (`x-ai-gateway-url`) reject loopback/private/metadata IPs unless matching the server's configured `CUSTOM_AI_API_URL`. DB passwords are encrypted with AES-256-GCM (`ENCRYPTION_KEY`) in memory and not stored in `localStorage`.
+- **Groq & Local Ollama Support:** Supports Groq with automatic `404`/`429` model discovery/fallback, or 100% private local inference via Ollama (`USE_LOCAL_LLM=true`).
 
 ---
 
-## 🕸️ The LangGraph Agent Topology
+## Pages, Graphs, & Button Guide
 
-Inside the **AI Brain**, we used **LangGraph** to build a deterministic, cyclical `StateGraph`. The database context is passed through 5 specialized AI Agents:
+### 1. Upload & Connect (`/upload`)
+- **What it does:** Ingests `.csv`, `.json`, `.sql`, `.db`/`.sqlite` files or connects directly to PostgreSQL, MySQL, SQLite, or MongoDB.
+- **Buttons:**
+  - **Upload & Analyze:** Sends the file to `/api/upload-csv`, `/api/upload-json`, `/api/upload-sql`, or `/api/upload-sqlite`, ingests rows into your isolated workspace DB, and redirects to `/processing`.
+  - **Test Connection:** Calls `/api/test-db` to verify database reachability and latency without running the full pipeline.
+  - **Connect & Extract Schema:** Stores encrypted connection details server-side and runs full schema extraction via `/api/connect-db`.
+  - **Sample Dataset Cards:** Loads built-in demo datasets (`E-Commerce`, `Healthcare`, `Financial`, `University`) for UI exploration.
 
-| Agent Node | Primary Function | Output |
-| :--- | :--- | :--- |
-| **`SchemaAgent`** | Connects directly to the DB, extracts and sanitizes the raw DDL. | Structured JSON schema map. |
-| **`RelationshipAgent`** | Infers hidden relationships and maps the topological layout. | ER mapping metadata. |
-| **`QualityAgent`** | Runs the deterministic Pandas anomaly detection algorithms. | Statistical outlier metrics & row indices. |
-| **`RAGAgent`** | Generates embeddings and populates the local ChromaDB vector store. | Populated Vector Index. |
-| **`ReasoningAgent`** | Synthesizes the output of all previous agents to generate actionable insights. | Actionable SQL DDL fixes (e.g., *"Add a B-Tree index to Column X"*). |
+### 2. Multi-Agent Processing (`/processing`)
+- **What happens:** Opens a live Server-Sent Events stream (`POST /api/analyze-stream`) running the 7-node LangGraph workflow (`Master`, `Schema`, `Relationship`, `Data Quality`, `RAG Knowledge`, `Reasoning`, `Visualization`).
+- **Buttons:**
+  - **Retry Analysis:** Re-triggers the pipeline if an error banner appears.
+  - **Reset Pipeline:** Clears current `localStorage` analysis state.
+
+### 3. Dataset Info — 7-Point EDA (`/dataset-info`) *(New)*
+Computes exact `pandas`/`numpy` statistics across your full table to answer the 7 core data science questions:
+1. **How big is the data?** → Summary KPI cards (Rows, Columns, Total Cells, Memory MB/KB, Numeric vs. Categorical split, Missing & Duplicate rates).
+2. **How does the data look like?** → Tabs (**First 10 (Head)** | **Last 10 (Tail)** | **Random 10 Sample**) highlighting `NULL` cells.
+3. **What is the data type of columns?** → Table showing Pandas dtype, inferred semantic type (`Numeric Continuous`, `Categorical`, `Identifier`, `Datetime`, `Numeric (Stored as Text)`), unique count/%, and **Dirty Numeric Text** flags (e.g., `"$50,000"`, `"10K"`).
+4. **Are there missing values?** → **Missing % Horizontal/Vertical Bar Chart** showing which columns have nulls and their percentage, paired with a table of recommended fixes (Median/Mean/Mode/Drop).
+5. **How does the data look mathematically?** → Numeric summary table (`mean`, `std`, `min`, `25%`, `median`, `75%`, `max`, `skewness`, `IQR outliers`) + categorical frequency cards.
+6. **Are there any duplicate values?** → Exact duplicate row count/%, duplicate row preview table, and Primary Key candidate columns.
+7. **How is the correlation between columns?** → **Color-Coded Correlation Heatmap Matrix** (green = positive correlation, red = negative correlation) + **Strongest Pairs** cards + **Multicollinearity Alerts** (`|r| >= 0.85`).
+- **Buttons:**
+  - **Table Dropdown / Refresh:** Reloads `/api/eda/profile` from Python for the selected table.
+  - **Pearson / Spearman Toggle:** Switches the correlation heatmap between linear (Pearson) and rank-order (Spearman) correlation.
+  - **AI Data Scientist Readout:** Sends the computed profile numbers to `/api/eda/ai-summary` for a grounded LLM summary.
+
+### 4. ML Benchmark Lab — Raw vs. Preprocessed Comparison (`/model-lab`) *(New)*
+Benchmarks 6 ML algorithms (`Dummy Baseline`, `Logistic/Ridge Regression`, `K-Nearest Neighbors`, `Decision Tree`, `Random Forest`, `HistGradientBoosting`) side-by-side using leakage-free cross-validation (`Pipeline` + `ColumnTransformer` fitted strictly inside each training fold).
+- **What the Graph Shows:**
+  - **Grouped Bar Chart (`Raw` vs. `Preprocessed`):** Compares each algorithm's score on uncleaned raw baseline data (gray bars) against your preprocessed pipeline (green bars), using **Weighted F1 (%)** for Classification or **R² Score** for Regression.
+  - **Leaderboard Table:** Displays `Raw`, `Preprocessed`, `Δ Change` (green positive lift / red drop), `Overfit Gap` (`Train − CV Score`), and `Fit Time (ms)`.
+- **Buttons & Modes:**
+  - **Our Recommended (Tab):** Applies our auto-detected optimal pipeline (`POST /api/ml/recommend-preprocessing`) with explanations for every step.
+  - **Guided Suggestions (Tab):** Shows individual suggestion cards with **Enabled / Disabled** toggles and option dropdowns so you can test turning specific preprocessing steps on/off.
+  - **Custom Manual (Tab):** Full manual control over numeric/categorical imputation, scaling (`StandardScaler`, `RobustScaler`, `MinMaxScaler`, `None`), encoding (`One-Hot`, `Ordinal`), IQR outlier clipping, Yeo-Johnson skew transform, CV folds, duplicate removal, dirty-numeric parsing, and per-column **Drop** checkboxes.
+  - **Compare Algorithms:** Calls `/api/ml/compare-algorithms`, runs both Raw and Preprocessed CV suites, generates the chart/leaderboard, and asks the AI Data Scientist to explain *why* scores changed.
+  - **Cleaned CSV:** Downloads the preprocessed dataset as a `.csv` file.
+  - **Sklearn Code / Copy Code:** Reveals and copies reproducible `scikit-learn` Python pipeline code matching your settings.
+
+### 5. Business Intelligence (`/business-intel`)
+- **What the Graphs Show:** Dynamic KPI cards + Bar, Line, Area, and Pie charts generated from your uploaded data.
+- **Buttons:** Pin suggested charts, create custom AI prompt charts (`/api/generate-chart`), or delete pinned charts.
+
+### 6. Target Analysis (`/target-analysis`)
+- **What the Graphs Show:** Univariate target histogram/distribution, bivariate scatter/grouped bar plots for selected input features vs. target.
+- **Buttons:** **Generate AI Report** computes variable statistics across your rows and generates a Markdown + Mermaid report via `/api/chat`.
+
+### 7. Clustering (`/clustering`)
+- **What the Graphs Show:** **2D PCA Scatter Plot** colored by K-Means cluster (computed after `StandardScaler` + `OneHotEncoder` + `SimpleImputer`), plus cluster summary cards and silhouette score.
+- **Buttons:**
+  - **AI Auto-Suggest:** Calls `/api/ml/cluster-suggestions` to recommend 3 insightful feature sets. Clicking a suggestion card immediately updates features and runs clustering.
+  - **Run Clustering:** Calls `/api/ml/cluster` with the selected features and cluster count `k`.
+
+### 8. Schema Explorer, Quality Metrics, Data Explorer, & AI Insights
+- **Schema Explorer (`/schema-explorer`):** Interactive ER diagram (`ReactFlow` / `Mermaid`) showing tables and foreign-key/inferred relationships.
+- **Quality Metrics (`/quality-metrics`):** Completeness bar chart, attribute type donut, missing ratios, cardinality chart, and row/cell problem diagnostics.
+- **Data Explorer (`/data-explorer`):** Searchable tabular browser of ingested tables.
+- **AI Insights (`/insights`):** Grounded anomaly, quality, schema, and business insights generated by `ReasoningAgent`.
+
+### 9. AI Data Assistant (`/rag-knowledge`)
+- **What it does:** Hybrid **Schema-RAG + Text-to-SQL** assistant. Displays indexed ChromaDB schema chunks and measured retrieval latency in the right panel.
+- **Buttons:**
+  - **Suggested Prompts / Send:** Calls `POST /api/rag-query`, retrieves relevant schema chunks from ChromaDB (`/api/rag-retrieve`), writes a read-only SQL query with self-correction, executes it against your isolated DB, and shows the answer + executed SQL + retrieved chunks.
 
 ---
 
-## 🚧 Challenges We Conquered
-
-Building an autonomous AI data platform in a hackathon weekend came with significant hurdles:
-
-| Challenge | Our Solution |
-| :--- | :--- |
-| **LLM Math Hallucinations** <br/> *The LLM failed miserably at basic math when asked to find outliers, hallucinating non-existent rows.* | We **decoupled the math**. We wrote deterministic Python scripts (`pandas`, `scikit-learn`) to do the heavy mathematical lifting, and only use the LLM to synthesize and explain the results. |
-| **Context Window Limits** <br/> *Feeding an entire enterprise database schema into a prompt exceeds token limits and causes massive latency.* | We implemented **ChromaDB** to chunk the schema and only inject the Top-K relevant tables into the prompt based on cosine similarity search. |
-| **Logic Leakage & Freezing** <br/> *We initially calculated outliers in the browser, causing the React UI to freeze on large datasets.* | We refactored our Python `QualityAgent` to return highly precise **cell-level anomaly data**, so the React frontend simply renders the results instantly. |
-
----
-
-## 🔒 Security & The "Local-First" Vision
-
-A major concern with AI in data engineering is sending sensitive database schemas and PII to third-party APIs. 
-
-While this hackathon demo uses **Groq** for high-speed presentation inference, we built the AI Layer with a **Dual LLM Engine**. By simply flipping a switch in our configuration (`USE_LOCAL_LLM=true`), DBSense AI routes all inference to a local **Ollama** instance. Combined with our local ChromaDB vector store, this architecture ensures that **zero bytes of data ever leave the host machine** in a true production enterprise setup.
-
----
-
-## 🛠️ How to Run the Demo
+## Quick Start (Local Development)
 
 ### Prerequisites
 - `Node.js` (v18+)
-- `Python` (3.9+)
-- `C++ Build Tools` (Required for compiling ChromaDB locally)
-- A [Groq API Key](https://console.groq.com/keys)
+- `Python` (3.10+)
+- A Groq API key (or local Ollama running `qwen3:8b`)
 
 ### 1. Install Dependencies
-We set up **npm workspaces** so a single command installs dependencies for the Frontend, Backend, and automatically provisions a Python virtual environment for the AI layer.
-
 ```bash
-git clone https://github.com/your-username/dbsense-ai.git
-cd dbsense-ai
-
-# For Mac/Linux:
-npm run install:all
-
-# For Windows:
-npm run install:all:win
+npm run install:all       # Mac / Linux
+npm run install:all:win   # Windows
 ```
 
-### 2. Environment Setup
-Create a `.env` file at the root.
-
+### 2. Configure `.env`
+Create **one** `.env` file in the root `DbsensAi/` folder (copy `.env.example`):
 ```env
 PORT=5001
 AI_LAYER_URL=http://127.0.0.1:8000
+USE_LOCAL_LLM=false
 GROQ_API_KEY=your_groq_api_key_here
-
-# To test our Local LLM architecture (requires local Ollama):
-# USE_LOCAL_LLM=true
-# CUSTOM_AI_API_URL=http://localhost:11434/v1
 ```
 
-### 3. Launch the Platform
-Start all three microservices simultaneously:
-
+### 3. Run the Application
 ```bash
-# For Mac/Linux:
-npm run dev
-
-# For Windows:
-npm run dev:win
+npm run dev       # Mac / Linux
+npm run dev:win   # Windows
 ```
-
-| Service | Local URL |
-| :--- | :--- |
-| **📱 Frontend UI** | `http://localhost:5173` |
-| **🛡️ Backend API** | `http://localhost:5001` |
-| **🧠 AI Swagger Docs** | `http://localhost:8000/docs` |
+- **Frontend:** `http://localhost:3000`
+- **Backend API:** `http://localhost:5001`
+- **Python AI Docs:** `http://127.0.0.1:8000/docs`
 
 ---
 
-## 🔮 What's Next?
-- **Automated Remediation:** Allowing the AI to safely execute the `CREATE INDEX` or `ALTER TABLE` commands it recommends directly on the database.
-- **Native Data Warehouse Integrations:** Adding direct connectors for Snowflake, BigQuery, and AWS Redshift.
-- **Time-Series Forecasting:** Implementing ARIMA/Prophet models to automatically forecast temporal database columns.
+## Summary
 
-<br/>
-<div align="center">
-  <i>Built with ❤️ and way too much coffee during the hackathon.</i>
-</div>
+DBSense AI combines deterministic Python analytics (`pandas`, `numpy`, `scikit-learn`) with LLM orchestration (`LangGraph`, `Groq` / `Ollama`) and workspace-isolated storage (`SQLite` + `ChromaDB`). Users can upload or connect any structured database, immediately inspect its complete 7-point mathematical & correlation profile on **Dataset Info**, interactively experiment with **Raw vs. Preprocessed** machine learning pipelines in **ML Benchmark Lab**, cluster records with proper feature scaling, and query tables safely in plain English via read-only **Text-to-SQL**.

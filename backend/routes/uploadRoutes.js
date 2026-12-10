@@ -1,13 +1,25 @@
 import express from 'express'
 import multer from 'multer'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 import Papa from 'papaparse'
-import { dbRun } from '../config/database.js'
+import { dbRun, getWorkspaceDbPath } from '../config/database.js'
 import { getLLMClient } from '../services/llmService.js'
 import { parseSqlDump } from '../lib/sqlParser.js'
+import { getWorkspaceId } from '../lib/security.js'
 
-const storage = multer.memoryStorage()
-const upload = multer({ storage: storage })
+const upload = multer({
+  dest: path.join(os.tmpdir(), 'dbsense-uploads'),
+  limits: { fileSize: 50 * 1024 * 1024 }
+})
 const router = express.Router()
+
+function readUploadedTextAndCleanup(file) {
+  const content = fs.readFileSync(file.path, 'utf8')
+  try { fs.unlinkSync(file.path) } catch {}
+  return content
+}
 
 // Helper to safely parse formatted currency or comma-separated numbers (e.g. "$52,400.00" -> 52400)
 function parseCleanNumber(val) {
@@ -26,7 +38,13 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
     return res.status(400).json({ error: 'No file uploaded' })
   }
 
-  const csvData = req.file.buffer.toString('utf8')
+  const workspaceId = getWorkspaceId(req)
+  let csvData = ''
+  try {
+    csvData = readUploadedTextAndCleanup(req.file)
+  } catch (readErr) {
+    return res.status(400).json({ error: 'Failed to read uploaded CSV file' })
+  }
   
   Papa.parse(csvData, {
     header: true,
@@ -70,27 +88,25 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
 
       const tableName = req.file.originalname.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase()
 
-      // --- SQLITE DATA INGESTION ---
+      // --- SQLITE DATA INGESTION (Workspace Isolated) ---
       try {
-        await dbRun(`DROP TABLE IF EXISTS "${tableName}"`);
-        const colDefs = columns.map(c => `"${c.name}" ${c.type}`).join(', ')
-        await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`);
+        await dbRun(`DROP TABLE IF EXISTS "${tableName}"`, [], workspaceId);
+        const colDefs = columns.map(c => `"${c.name.replace(/"/g, '')}" ${c.type}`).join(', ')
+        await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`, [], workspaceId);
         
-        // Bulk insert
         const placeholders = columns.map(() => '?').join(',')
         const insertQuery = `INSERT INTO "${tableName}" VALUES (${placeholders})`
         
-        // Using a transaction for speed
-        await dbRun('BEGIN TRANSACTION');
+        await dbRun('BEGIN TRANSACTION', [], workspaceId);
         for (const row of fullData) {
           const values = columns.map(c => row[c.name] !== undefined ? row[c.name] : null);
-          await dbRun(insertQuery, values);
+          await dbRun(insertQuery, values, workspaceId);
         }
-        await dbRun('COMMIT');
-        console.log(`✅ Ingested ${fullData.length} rows into SQLite table '${tableName}'`);
+        await dbRun('COMMIT', [], workspaceId);
+        console.log(`✅ Ingested ${fullData.length} rows into workspace '${workspaceId}' SQLite table '${tableName}'`);
       } catch (err) {
         console.error("SQLite Ingestion Error:", err);
-        await dbRun('ROLLBACK').catch(() => {});
+        await dbRun('ROLLBACK', [], workspaceId).catch(() => {});
       }
       
       // Limit data for frontend dashboard/charts to 150 rows
@@ -101,7 +117,7 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
       // ----------------------------------------------------
       let aiConfig = { kpis: [], charts: [] };
 
-      if (process.env.GROQ_API_KEY) {
+      if (process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true') {
         const filteredColumns = columns.filter(c => !/(^id$|_id$)/i.test(c.name));
         const columnsInfo = filteredColumns.map(c => `${c.name} (${c.type})`).join(', ');
         const sampleData = JSON.stringify(data.slice(0, 3));
@@ -135,7 +151,7 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
         try {
           const chatCompletion = await getLLMClient(req).chat.completions.create({
             messages: [{ role: 'user', content: systemPrompt }],
-            model: 'openai/gpt-oss-20b',
+            model: 'llama-3.3-70b-versatile',
             temperature: 0.0, // Fully deterministic (no randomness)
             response_format: { type: "json_object" }
           });
@@ -254,22 +270,23 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
 
       const customData = {
         name: req.file.originalname + ' (Backend Parsed)',
+        workspaceId,
         tablesCount: 1,
-        totalRecords: data.length, 
+        totalRecords: fullData.length, 
         columnTypesBreakdown: breakdown,
         tables: [{
           name: tableName,
           columns: columns,
           columnsCount: columns.length,
-          records: data.length,
+          records: fullData.length,
           size: (req.file.size / 1024).toFixed(1) + ' KB',
           description: `Server imported table from ${req.file.originalname}`,
-          sampleRows: data.slice(0, 150)
+          sampleRows: data.slice(0, 50)
         }],
         relationships: [],
         dynamicKpis: computedKpis,
         dynamicCharts: computedCharts,
-        businessMetrics: {}, // Deprecated in favor of dynamic
+        businessMetrics: {},
         ragChunks: [],
         insights: []
       }
@@ -304,8 +321,9 @@ router.post('/api/upload-json', upload.single('file'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'No JSON file uploaded' })
   }
+  const workspaceId = getWorkspaceId(req)
   try {
-    const jsonContent = req.file.buffer.toString('utf8')
+    const jsonContent = readUploadedTextAndCleanup(req.file)
     const parsedData = JSON.parse(jsonContent)
     
     let dataArray = []
@@ -346,14 +364,14 @@ router.post('/api/upload-json', upload.single('file'), async (req, res) => {
       }
     })
 
-    const tableName = req.file.originalname.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()
+    const tableName = req.file.originalname.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase()
 
-    // SQLite data ingestion
-    await dbRun('BEGIN TRANSACTION');
-    await dbRun(`DROP TABLE IF EXISTS "${tableName}"`);
+    // SQLite data ingestion (workspace isolated)
+    await dbRun('BEGIN TRANSACTION', [], workspaceId);
+    await dbRun(`DROP TABLE IF EXISTS "${tableName}"`, [], workspaceId);
     
-    const colDefs = columns.map(c => `"${c.name}" ${c.type}`).join(', ');
-    await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`);
+    const colDefs = columns.map(c => `"${c.name.replace(/"/g, '')}" ${c.type}`).join(', ');
+    await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`, [], workspaceId);
 
     const placeholders = columns.map(() => '?').join(', ');
     const insertSql = `INSERT INTO "${tableName}" VALUES (${placeholders})`;
@@ -361,37 +379,47 @@ router.post('/api/upload-json', upload.single('file'), async (req, res) => {
     for (const row of dataArray) {
       const values = columns.map(c => {
         const val = row[c.name]
-        if (typeof val === 'object') return JSON.stringify(val)
-        return val
+        if (val !== null && typeof val === 'object') return JSON.stringify(val)
+        return val !== undefined ? val : null
       });
-      await dbRunParam(insertSql, values);
+      await dbRun(insertSql, values, workspaceId);
     }
-    await dbRun('COMMIT');
+    await dbRun('COMMIT', [], workspaceId);
 
-    const result = {
-      name: req.file.originalname + ' (Uploaded)',
+    const customDetails = {
+      name: req.file.originalname,
+      workspaceId,
       tablesCount: 1,
       columnsCount: columns.length,
       relationshipsCount: 0,
       totalRecords: dataArray.length,
       totalSize: `${(req.file.size / 1024).toFixed(1)} KB`,
-      qualityScore: 98,
+      qualityScore: 100,
       tables: [{
         name: tableName,
         size: `${(req.file.size / 1024).toFixed(1)} KB`,
         records: dataArray.length,
-        quality: 98,
         primaryKey: columns[0]?.name || 'id',
         columns,
-        sampleRows: dataArray.slice(0, 150)
+        sampleRows: dataArray.slice(0, 50)
       }],
-      sampleRows: dataArray.slice(0, 150)
+      sampleRows: dataArray.slice(0, 50),
+      dynamicKpis: [
+        { title: 'Tables', value: '1' },
+        { title: 'Columns', value: String(columns.length) },
+        { title: 'Total Records', value: dataArray.length.toLocaleString() }
+      ],
+      dynamicCharts: []
     }
 
-    return res.json(result)
+    return res.json({
+      success: true,
+      datasetKey: 'Custom JSON',
+      customDetails
+    })
   } catch (err) {
     console.error('Error processing JSON upload:', err);
-    try { await dbRun('ROLLBACK'); } catch (e) {}
+    try { await dbRun('ROLLBACK', [], workspaceId); } catch (e) {}
     return res.status(500).json({ error: 'Failed to process JSON file' })
   }
 })
@@ -401,44 +429,43 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'No SQL file uploaded' })
   }
+  const workspaceId = getWorkspaceId(req)
   try {
-    const sqlContent = req.file.buffer.toString('utf8')
+    const sqlContent = readUploadedTextAndCleanup(req.file)
     const parsed = parseSqlDump(sqlContent, req.file.originalname)
 
-    // --- SQLITE DATA INGESTION ---
+    // --- SQLITE DATA INGESTION (Workspace Isolated) ---
     try {
-      await dbRun('BEGIN TRANSACTION');
+      await dbRun('BEGIN TRANSACTION', [], workspaceId);
       for (const table of parsed.tables) {
-        // Sanitize table name
         const tName = table.name.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-        await dbRun(`DROP TABLE IF EXISTS ${tName}`);
+        await dbRun(`DROP TABLE IF EXISTS "${tName}"`, [], workspaceId);
         
-        // Use VARCHAR as default for all extracted SQL columns since SQLite is flexible
-        const colDefs = table.columns.map(c => `"${c.name}" VARCHAR`).join(', ');
+        const colDefs = table.columns.map(c => `"${c.name.replace(/"/g, '')}" VARCHAR`).join(', ');
         if (colDefs.length > 0) {
-          await dbRun(`CREATE TABLE ${tName} (${colDefs})`);
+          await dbRun(`CREATE TABLE "${tName}" (${colDefs})`, [], workspaceId);
           
           if (table.sampleRows && table.sampleRows.length > 0) {
             const placeholders = table.columns.map(() => '?').join(',');
-            const insertQuery = `INSERT INTO ${tName} VALUES (${placeholders})`;
+            const insertQuery = `INSERT INTO "${tName}" VALUES (${placeholders})`;
             for (const row of table.sampleRows) {
               const values = table.columns.map(c => row[c.name] !== undefined ? row[c.name] : null);
-              await dbRun(insertQuery, values);
+              await dbRun(insertQuery, values, workspaceId);
             }
-            console.log(`✅ Ingested ${table.sampleRows.length} rows into SQLite table '${tName}'`);
+            console.log(`✅ Ingested ${table.sampleRows.length} rows into workspace '${workspaceId}' SQLite table '${tName}'`);
           }
         }
       }
-      await dbRun('COMMIT');
+      await dbRun('COMMIT', [], workspaceId);
     } catch (err) {
       console.error("SQLite Ingestion Error (SQL Dump):", err);
-      await dbRun('ROLLBACK').catch(() => {});
+      await dbRun('ROLLBACK', [], workspaceId).catch(() => {});
       return res.status(500).json({ error: `Failed to ingest SQL data into the backend engine: ${err.message}. Please check if the SQL file contains valid syntax.` });
     }
 
-    // Slice sampleRows to 150 max to prevent massive frontend payloads
+    // Slice sampleRows to 50 max to prevent localStorage bloat
     parsed.tables.forEach(t => {
-      if (t.sampleRows) t.sampleRows = t.sampleRows.slice(0, 150);
+      if (t.sampleRows) t.sampleRows = t.sampleRows.slice(0, 50);
     });
 
     // Gather all sample rows across all tables
@@ -450,7 +477,7 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
     // ──────────────────────────────────────────────────────────────────
     let aiConfig = { kpis: [], charts: [] }
 
-    if (process.env.GROQ_API_KEY && parsed.tables.length > 0) {
+    if ((process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true') && parsed.tables.length > 0) {
       const schemaDescription = parsed.tables.map(t => {
         const cols = (t.columns || []).filter(c => !/(^id$|_id$)/i.test(c.name)).map(c => `${c.name} (${c.type || 'TEXT'})`).join(', ')
         return `Table ${t.name}: ${cols}`
@@ -481,7 +508,7 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
       try {
         const completion = await getLLMClient(req).chat.completions.create({
           messages: [{ role: 'user', content: systemPrompt }],
-          model: 'openai/gpt-oss-20b',
+          model: 'llama-3.3-70b-versatile',
           temperature: 0.0,
           response_format: { type: 'json_object' }
         })
@@ -612,6 +639,7 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
       datasetKey: 'SQL Dump',
       customDetails: {
         ...parsed,
+        workspaceId,
         name: req.file.originalname,
         dynamicKpis: computedKpis,
         dynamicCharts: computedCharts
@@ -623,6 +651,35 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
   }
 })
 
+// SQLite (.db / .sqlite) Upload Endpoint
+router.post('/api/upload-sqlite', upload.single('file'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No SQLite database file uploaded' })
+  }
+  const workspaceId = getWorkspaceId(req)
+  try {
+    const destPath = getWorkspaceDbPath(workspaceId)
+    fs.copyFileSync(req.file.path, destPath)
+    try { fs.unlinkSync(req.file.path) } catch {}
 
+    return res.json({
+      success: true,
+      datasetKey: 'Custom Database',
+      customDetails: {
+        name: req.file.originalname,
+        workspaceId,
+        dbConfig: {
+          dbType: 'sqlite',
+          filename: destPath
+        },
+        size: `${(req.file.size / (1024 * 1024)).toFixed(2)} MB`,
+        tables: []
+      }
+    })
+  } catch (err) {
+    try { fs.unlinkSync(req.file.path) } catch {}
+    return res.status(500).json({ error: `Failed to import SQLite file: ${err.message}` })
+  }
+})
 
 export default router;

@@ -1,0 +1,752 @@
+"""
+ML Benchmark & Preprocessing Comparison Router for DBSense AI.
+Compares multiple ML algorithms on Raw/Minimal Data vs. Preprocessed Data
+with zero data leakage (ColumnTransformer + Pipeline inside K-Fold CV),
+supporting Recommended, Guided Suggestions, and Custom Manual preprocessing.
+"""
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from typing import List, Dict, Any, Optional
+import json
+import time
+import traceback
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import StratifiedKFold, KFold, cross_validate
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import (
+    StandardScaler,
+    RobustScaler,
+    MinMaxScaler,
+    OneHotEncoder,
+    OrdinalEncoder,
+    PowerTransformer,
+    LabelEncoder,
+    FunctionTransformer,
+)
+from sklearn.metrics import make_scorer, precision_score, recall_score
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    RandomForestRegressor,
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+)
+from langchain_core.messages import HumanMessage
+
+from db_utils import load_dataframe_safely
+from ml_router import extract_number
+from llm_factory import invoke_llm
+
+router = APIRouter(prefix="/api/ml", tags=["ML Benchmark Lab"])
+
+
+class PreprocessingRecommendRequest(BaseModel):
+    table_name: Optional[str] = None
+    target_column: str
+    data: Optional[List[Dict[str, Any]]] = None
+    db_config: Optional[Dict[str, Any]] = None
+    workspace_id: Optional[str] = "default"
+
+
+class PreprocessingConfig(BaseModel):
+    drop_columns: List[str] = []
+    drop_duplicates: bool = True
+    parse_dirty_numeric: bool = True
+    numeric_imputation: str = "median"       # median | mean | most_frequent | drop_rows
+    categorical_imputation: str = "most_frequent"  # most_frequent | constant_unknown | drop_rows
+    outlier_strategy: str = "none"           # none | iqr_clip
+    skew_transform: str = "none"             # none | yeo_johnson
+    encoding: str = "onehot"                 # onehot | ordinal
+    scaling: str = "standard"                # standard | robust | minmax | none
+    handle_imbalance: bool = False
+    cv_folds: int = 5
+
+
+class CompareAlgorithmsRequest(BaseModel):
+    table_name: Optional[str] = None
+    target_column: str
+    task_type: Optional[str] = None          # classification | regression (auto if None)
+    data: Optional[List[Dict[str, Any]]] = None
+    db_config: Optional[Dict[str, Any]] = None
+    workspace_id: Optional[str] = "default"
+    preprocessing: PreprocessingConfig = PreprocessingConfig()
+    algorithms: Optional[List[str]] = None
+
+
+def _detect_task_type(target_series: pd.Series) -> str:
+    clean = target_series.dropna()
+    if clean.empty:
+        return "classification"
+    if pd.api.types.is_bool_dtype(clean):
+        return "classification"
+    if pd.api.types.is_numeric_dtype(clean):
+        n_unique = clean.nunique()
+        if pd.api.types.is_integer_dtype(clean) and n_unique <= 15:
+            return "classification"
+        if n_unique <= 10 and np.all(np.mod(clean, 1) == 0):
+            return "classification"
+        return "regression"
+    return "classification"
+
+
+def _is_dirty_numeric(series: pd.Series) -> bool:
+    if pd.api.types.is_numeric_dtype(series):
+        return False
+    non_null = series.dropna().astype(str).str.strip()
+    non_null = non_null[non_null != ""]
+    if len(non_null) < 5:
+        return False
+    parsed = non_null.head(300).apply(extract_number)
+    return float(parsed.notna().mean()) >= 0.8
+
+
+def _iqr_clip_array(X):
+    X_arr = np.array(X, dtype=float, copy=True)
+    if X_arr.ndim == 1:
+        X_arr = X_arr.reshape(-1, 1)
+    for col_idx in range(X_arr.shape[1]):
+        col = X_arr[:, col_idx]
+        valid = col[~np.isnan(col)]
+        if len(valid) < 4:
+            continue
+        q1, q3 = np.percentile(valid, [25, 75])
+        iqr = q3 - q1
+        if iqr > 0:
+            lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+            X_arr[:, col_idx] = np.clip(col, lower, upper)
+    return X_arr
+
+
+@router.post("/recommend-preprocessing")
+def recommend_preprocessing(req: PreprocessingRecommendRequest):
+    try:
+        df = load_dataframe_safely(
+            table_name=req.table_name,
+            data=req.data,
+            db_config=req.db_config,
+            workspace_id=req.workspace_id,
+            row_limit=20000,
+        )
+        df = df.replace(r"^\s*$", np.nan, regex=True)
+
+        if req.target_column not in df.columns:
+            raise ValueError(f"Target column '{req.target_column}' not found in dataset.")
+
+        target_series = df[req.target_column]
+        task_type = _detect_task_type(target_series)
+        n_rows = len(df)
+        n_dedup_rows = max(1, len(df.drop_duplicates()))
+
+        target_warning = None
+        if task_type == "classification":
+            n_target_uniq = int(target_series.dropna().nunique())
+            if n_target_uniq > 25:
+                target_warning = (
+                    f"Target '{req.target_column}' has {n_target_uniq} unique values. "
+                    "During benchmarking, only the top 15 most frequent classes will be evaluated (others grouped into 'Other') for speed and stability. "
+                    "Consider choosing a categorical label or numeric metric column instead."
+                )
+
+        drop_cols = []
+        drop_reasons = {}
+        dirty_num_cols = []
+        skewed_cols = []
+        outlier_cols = []
+        high_card_cols = []
+        missing_num = False
+        missing_cat = False
+
+        feature_cols = [c for c in df.columns if c != req.target_column]
+        col_metadata = []
+
+        # Parsed target for leakage check if numeric
+        target_num = None
+        if pd.api.types.is_numeric_dtype(target_series):
+            target_num = target_series
+        elif _is_dirty_numeric(target_series):
+            target_num = target_series.apply(extract_number)
+
+        for col in feature_cols:
+            s = df[col]
+            miss_pct = float(s.isna().mean() * 100)
+            n_uniq = int(s.dropna().nunique())
+            lower_c = col.lower()
+            dirty = _is_dirty_numeric(s)
+            is_num = pd.api.types.is_numeric_dtype(s) or dirty
+
+            reason = None
+            if n_uniq <= 1:
+                reason = "Constant column (zero variance)"
+            elif miss_pct > 65:
+                reason = f"Too many missing values ({round(miss_pct, 1)}%)"
+            elif (lower_c == "id" or lower_c.endswith("_id") or lower_c.startswith("id_")) and n_uniq >= max(5, int(0.75 * n_dedup_rows)):
+                reason = "Identifier column (causes overfitting)"
+            elif not is_num and n_uniq >= max(25, int(0.85 * n_dedup_rows)):
+                reason = "High-cardinality unique text"
+
+            if not reason and is_num and target_num is not None:
+                num_s = s if pd.api.types.is_numeric_dtype(s) else s.apply(extract_number)
+                joined = pd.concat([num_s, target_num], axis=1).dropna()
+                if len(joined) >= 10 and joined.iloc[:, 0].std() > 0 and joined.iloc[:, 1].std() > 0:
+                    corr = abs(float(joined.iloc[:, 0].corr(joined.iloc[:, 1])))
+                    if corr >= 0.99:
+                        reason = f"Potential target leakage (|r| = {round(corr, 3)})"
+
+            if reason:
+                drop_cols.append(col)
+                drop_reasons[col] = reason
+
+            if dirty:
+                dirty_num_cols.append(col)
+
+            if is_num:
+                if miss_pct > 0:
+                    missing_num = True
+                num_s = (s if pd.api.types.is_numeric_dtype(s) else s.apply(extract_number)).dropna()
+                if len(num_s) > 4:
+                    sk = abs(float(num_s.skew()))
+                    if sk > 1.0:
+                        skewed_cols.append(col)
+                    q1, q3 = num_s.quantile(0.25), num_s.quantile(0.75)
+                    iqr = q3 - q1
+                    if iqr > 0 and (((num_s < q1 - 1.5 * iqr) | (num_s > q3 + 1.5 * iqr)).mean() > 0.02):
+                        outlier_cols.append(col)
+            else:
+                if miss_pct > 0:
+                    missing_cat = True
+                if n_uniq > 15:
+                    high_card_cols.append(col)
+
+        dup_count = int(df.duplicated().sum())
+        imbalance_detected = False
+        if task_type == "classification":
+            vc = target_series.dropna().value_counts(normalize=True)
+            if len(vc) >= 2 and float(vc.min()) < 0.25:
+                imbalance_detected = True
+
+        rec_scaling = "robust" if outlier_cols else "standard"
+        rec_outlier = "iqr_clip" if outlier_cols else "none"
+        rec_skew = "yeo_johnson" if skewed_cols else "none"
+        rec_num_imp = "median" if (skewed_cols or outlier_cols) else "mean"
+        rec_encoding = "onehot" if len(high_card_cols) == 0 else "onehot"
+
+        for col in feature_cols:
+            col_metadata.append({
+                "name": col,
+                "is_numeric": bool(pd.api.types.is_numeric_dtype(df[col]) or _is_dirty_numeric(df[col])),
+                "dirty_numeric": col in dirty_num_cols,
+                "missing_pct": round(float(df[col].isna().mean() * 100), 2),
+                "unique_count": int(df[col].dropna().nunique()),
+                "recommended_drop": col in drop_cols,
+                "drop_reason": drop_reasons.get(col),
+            })
+
+        recommended_config = {
+            "drop_columns": drop_cols,
+            "drop_duplicates": dup_count > 0 and n_dedup_rows >= 8,
+            "parse_dirty_numeric": len(dirty_num_cols) > 0,
+            "numeric_imputation": rec_num_imp,
+            "categorical_imputation": "most_frequent",
+            "outlier_strategy": rec_outlier,
+            "skew_transform": rec_skew,
+            "encoding": rec_encoding,
+            "scaling": rec_scaling,
+            "handle_imbalance": imbalance_detected,
+            "cv_folds": 5 if n_rows >= 50 else (3 if n_rows >= 15 else 2),
+        }
+
+        suggestions = [
+            {
+                "id": "drop_columns",
+                "title": "Drop Non-Informative / Leakage Columns",
+                "reason": f"Found {len(drop_cols)} column(s) that are IDs, constant, >65% missing, or leakage risks." if drop_cols else "No problematic columns detected.",
+                "impact": "Prevents overfitting and removes noise.",
+                "affected_columns": drop_cols,
+                "recommended": len(drop_cols) > 0,
+                "field": "drop_columns",
+            },
+            {
+                "id": "drop_duplicates",
+                "title": "Remove Exact Duplicate Rows",
+                "reason": f"Detected {dup_count} duplicate rows ({round(dup_count / max(n_rows, 1) * 100, 1)}%)." if dup_count > 0 else "No duplicate rows detected.",
+                "impact": "Stops validation folds from leaking duplicate training rows.",
+                "affected_columns": [],
+                "recommended": dup_count > 0,
+                "field": "drop_duplicates",
+            },
+            {
+                "id": "parse_dirty_numeric",
+                "title": "Parse Currency / Suffix Strings to Numbers",
+                "reason": f"Columns {dirty_num_cols} contain formatted numbers (e.g., '$1,200', '10K') stored as text." if dirty_num_cols else "All numeric columns are already clean numeric types.",
+                "impact": "Unlocks mathematical scaling & regression instead of treating numbers as categories.",
+                "affected_columns": dirty_num_cols,
+                "recommended": len(dirty_num_cols) > 0,
+                "field": "parse_dirty_numeric",
+            },
+            {
+                "id": "numeric_imputation",
+                "title": f"Numeric Missing Value Strategy ({rec_num_imp.title()})",
+                "reason": "Median resists outlier pull in skewed columns." if rec_num_imp == "median" else "Mean preserves distribution center for symmetric features.",
+                "impact": "Eliminates NaN crashes cleanly inside CV folds.",
+                "recommended_value": rec_num_imp,
+                "options": ["median", "mean", "most_frequent", "drop_rows"],
+                "recommended": missing_num or True,
+                "field": "numeric_imputation",
+            },
+            {
+                "id": "outlier_strategy",
+                "title": "Outlier Clipping (IQR Winsorization)" if outlier_cols else "Outlier Handling (None Needed)",
+                "reason": f"Columns {outlier_cols} have >2% extreme IQR outliers." if outlier_cols else "Outlier rate is low.",
+                "impact": "Stabilizes Linear, Ridge, Logistic, and KNN models.",
+                "recommended_value": rec_outlier,
+                "options": ["none", "iqr_clip"],
+                "recommended": len(outlier_cols) > 0,
+                "field": "outlier_strategy",
+            },
+            {
+                "id": "skew_transform",
+                "title": "Skewness Power Transform (Yeo-Johnson)",
+                "reason": f"Columns {skewed_cols} have |skew| > 1.0." if skewed_cols else "Numeric distributions are reasonably symmetric.",
+                "impact": "Makes skewed distributions more Gaussian for linear models.",
+                "recommended_value": rec_skew,
+                "options": ["none", "yeo_johnson"],
+                "recommended": len(skewed_cols) > 0,
+                "field": "skew_transform",
+            },
+            {
+                "id": "scaling",
+                "title": f"Feature Scaling ({'RobustScaler' if rec_scaling == 'robust' else 'StandardScaler'})",
+                "reason": "RobustScaler uses median/IQR so outliers don't distort distances." if rec_scaling == "robust" else "StandardScaler puts all numeric features on equal footing.",
+                "impact": "Dramatically boosts KNN, Logistic Regression, and Ridge Regression.",
+                "recommended_value": rec_scaling,
+                "options": ["standard", "robust", "minmax", "none"],
+                "recommended": True,
+                "field": "scaling",
+            },
+        ]
+
+        if task_type == "classification":
+            suggestions.append({
+                "id": "handle_imbalance",
+                "title": "Class Imbalance Weighting (balanced)",
+                "reason": "Minority class is <25% of target labels." if imbalance_detected else "Target classes are reasonably balanced.",
+                "impact": "Improves Minority-class Recall and Macro/Weighted F1.",
+                "recommended": imbalance_detected,
+                "field": "handle_imbalance",
+            })
+
+        return {
+            "success": True,
+            "target_column": req.target_column,
+            "task_type": task_type,
+            "target_warning": target_warning,
+            "rows": n_rows,
+            "columns_count": len(df.columns),
+            "duplicates_count": dup_count,
+            "recommended_config": recommended_config,
+            "suggestions": suggestions,
+            "columns": col_metadata,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _build_models(task_type: str, handle_imbalance: bool, selected_algos: Optional[List[str]] = None):
+    cw = "balanced" if handle_imbalance else None
+    if task_type == "classification":
+        catalog = {
+            "Dummy Baseline": DummyClassifier(strategy="most_frequent"),
+            "Logistic Regression": LogisticRegression(max_iter=400, class_weight=cw, random_state=42),
+            "K-Nearest Neighbors": KNeighborsClassifier(n_neighbors=5),
+            "Decision Tree": DecisionTreeClassifier(max_depth=8, class_weight=cw, random_state=42),
+            "Random Forest": RandomForestClassifier(n_estimators=50, max_depth=10, class_weight=cw, random_state=42, n_jobs=1),
+            "HistGradientBoosting": HistGradientBoostingClassifier(max_iter=50, max_depth=6, random_state=42),
+        }
+    else:
+        catalog = {
+            "Dummy Baseline": DummyRegressor(strategy="mean"),
+            "Ridge Regression": Ridge(alpha=1.0, random_state=42),
+            "K-Nearest Neighbors": KNeighborsRegressor(n_neighbors=5),
+            "Decision Tree": DecisionTreeRegressor(max_depth=8, random_state=42),
+            "Random Forest": RandomForestRegressor(n_estimators=50, max_depth=10, random_state=42, n_jobs=1),
+            "HistGradientBoosting": HistGradientBoostingRegressor(max_iter=50, max_depth=6, random_state=42),
+        }
+    if selected_algos:
+        filtered = {k: v for k, v in catalog.items() if k in selected_algos}
+        if filtered:
+            return filtered
+    return catalog
+
+
+def _evaluate_suite(X: pd.DataFrame, y: np.ndarray, preprocessor: ColumnTransformer, task_type: str, cv_splitter, handle_imbalance: bool, selected_algos: Optional[List[str]] = None):
+    models = _build_models(task_type, handle_imbalance, selected_algos)
+    scoring = (
+        {
+            "accuracy": "accuracy",
+            "f1": "f1_weighted",
+            "precision": make_scorer(precision_score, average="weighted", zero_division=0),
+            "recall": make_scorer(recall_score, average="weighted", zero_division=0),
+        }
+        if task_type == "classification"
+        else {"r2": "r2", "rmse": "neg_root_mean_squared_error", "mae": "neg_mean_absolute_error"}
+    )
+
+    results = []
+    for name, est in models.items():
+        pipe = Pipeline([("prep", preprocessor), ("model", est)])
+        start = time.time()
+        try:
+            cv_res = cross_validate(
+                pipe,
+                X,
+                y,
+                cv=cv_splitter,
+                scoring=scoring,
+                return_train_score=True,
+                error_score=np.nan,
+            )
+            fit_ms = round((time.time() - start) * 1000, 1)
+
+            if task_type == "classification":
+                test_acc = float(np.nanmean(cv_res["test_accuracy"]))
+                test_f1 = float(np.nanmean(cv_res["test_f1"]))
+                train_f1 = float(np.nanmean(cv_res["train_f1"]))
+                test_prec = float(np.nanmean(cv_res["test_precision"]))
+                test_rec = float(np.nanmean(cv_res["test_recall"]))
+                primary = test_f1
+                overfit_gap = round(max(0.0, train_f1 - test_f1) * 100, 2)
+                results.append({
+                    "algorithm": name,
+                    "primary_metric": round(primary * 100, 2),
+                    "accuracy": round(test_acc * 100, 2),
+                    "f1": round(test_f1 * 100, 2),
+                    "precision": round(test_prec * 100, 2),
+                    "recall": round(test_rec * 100, 2),
+                    "train_score": round(train_f1 * 100, 2),
+                    "overfit_gap": overfit_gap,
+                    "fit_time_ms": fit_ms,
+                })
+            else:
+                test_r2 = float(np.nanmean(cv_res["test_r2"]))
+                train_r2 = float(np.nanmean(cv_res["train_r2"]))
+                test_rmse = float(-np.nanmean(cv_res["test_rmse"]))
+                test_mae = float(-np.nanmean(cv_res["test_mae"]))
+                overfit_gap = round(max(0.0, train_r2 - test_r2), 4)
+                results.append({
+                    "algorithm": name,
+                    "primary_metric": round(test_r2, 4),
+                    "r2": round(test_r2, 4),
+                    "rmse": round(test_rmse, 4),
+                    "mae": round(test_mae, 4),
+                    "train_score": round(train_r2, 4),
+                    "overfit_gap": overfit_gap,
+                    "fit_time_ms": fit_ms,
+                })
+        except Exception as err:
+            results.append({
+                "algorithm": name,
+                "primary_metric": None,
+                "error": str(err),
+                "fit_time_ms": round((time.time() - start) * 1000, 1),
+            })
+    return results
+
+
+def _generate_pipeline_code(target_col: str, task_type: str, cfg: PreprocessingConfig, num_cols: List[str], cat_cols: List[str], best_algo: str) -> str:
+    scaler_cls = {
+        "standard": "StandardScaler()",
+        "robust": "RobustScaler()",
+        "minmax": "MinMaxScaler()",
+        "none": "'passthrough'",
+    }.get(cfg.scaling, "StandardScaler()")
+    return f"""import pandas as pd
+from sklearn.model_selection import {'StratifiedKFold' if task_type == 'classification' else 'KFold'}, cross_val_score
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler, OneHotEncoder, OrdinalEncoder
+
+# Target: {target_col} ({task_type})
+numeric_cols = {num_cols}
+categorical_cols = {cat_cols}
+
+num_steps = [('imputer', SimpleImputer(strategy='{cfg.numeric_imputation if cfg.numeric_imputation != 'drop_rows' else 'median'}'))]
+{'num_steps.append(("scaler", ' + scaler_cls + '))' if cfg.scaling != 'none' else '# No numeric scaling selected'}
+
+cat_steps = [
+    ('imputer', SimpleImputer(strategy='{'most_frequent' if cfg.categorical_imputation == 'most_frequent' else 'constant'}', fill_value='Unknown')),
+    ('encoder', {'OneHotEncoder(handle_unknown="ignore", sparse_output=False)' if cfg.encoding == 'onehot' else 'OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)'})
+]
+
+preprocessor = ColumnTransformer([
+    ('num', Pipeline(num_steps), numeric_cols),
+    ('cat', Pipeline(cat_steps), categorical_cols),
+])
+# Best benchmarked model: {best_algo}
+"""
+
+
+@router.post("/compare-algorithms")
+def compare_algorithms(req: CompareAlgorithmsRequest):
+    try:
+        df_raw = load_dataframe_safely(
+            table_name=req.table_name,
+            data=req.data,
+            db_config=req.db_config,
+            workspace_id=req.workspace_id,
+            row_limit=5000,
+        )
+        df_raw = df_raw.replace(r"^\s*$", np.nan, regex=True)
+
+        if req.target_column not in df_raw.columns:
+            raise ValueError(f"Target column '{req.target_column}' not found.")
+
+        # Drop rows where target itself is missing (required for supervised comparison)
+        df_raw = df_raw.dropna(subset=[req.target_column]).reset_index(drop=True)
+        if len(df_raw) < 6:
+            raise ValueError("At least 6 valid rows with non-null target values are required to benchmark models (built-in sample tables only include 2-3 preview rows; upload a CSV/SQL/DB with 6+ rows).")
+
+        task_type = req.task_type or _detect_task_type(df_raw[req.target_column])
+        cfg = req.preprocessing
+
+        # Group ultra-high-cardinality classification targets (e.g. URL/name columns) into top 15 + 'Other'
+        if task_type == "classification":
+            t_str = df_raw[req.target_column].astype(str)
+            if t_str.nunique() > 20:
+                top_classes = t_str.value_counts().nlargest(15).index
+                df_raw[req.target_column] = t_str.where(t_str.isin(top_classes), "Other")
+            # Ensure >= 2 classes exist
+            if df_raw[req.target_column].astype(str).nunique() < 2:
+                raise ValueError(f"Target column '{req.target_column}' has fewer than 2 distinct classes after grouping.")
+
+        # Prepare Target
+        y_raw_series = df_raw[req.target_column]
+        if task_type == "regression" and not pd.api.types.is_numeric_dtype(y_raw_series):
+            y_raw_series = y_raw_series.apply(extract_number)
+            valid_mask = y_raw_series.notna()
+            df_raw = df_raw.loc[valid_mask].reset_index(drop=True)
+            y_raw_series = y_raw_series.loc[valid_mask].reset_index(drop=True)
+
+        # ── 1. RAW / BASELINE DATASET (Minimal survival only, no cleaning/scaling) ──
+        X_raw = df_raw.drop(columns=[req.target_column]).copy()
+        raw_num_cols = [c for c in X_raw.columns if pd.api.types.is_numeric_dtype(X_raw[c])]
+        raw_cat_cols = [c for c in X_raw.columns if c not in raw_num_cols]
+        for c in raw_cat_cols:
+            X_raw[c] = X_raw[c].astype(str)
+
+        raw_transformers = []
+        if raw_num_cols:
+            raw_transformers.append(("num", SimpleImputer(strategy="mean"), raw_num_cols))
+        if raw_cat_cols:
+            raw_transformers.append((
+                "cat",
+                Pipeline([
+                    ("imp", SimpleImputer(strategy="constant", fill_value="Missing")),
+                    ("ord", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)),
+                ]),
+                raw_cat_cols,
+            ))
+        raw_preprocessor = ColumnTransformer(raw_transformers)
+
+        if task_type == "classification":
+            le = LabelEncoder()
+            y_raw = le.fit_transform(y_raw_series.astype(str))
+            min_class_count = int(pd.Series(y_raw).value_counts().min())
+            if min_class_count >= 2:
+                raw_folds = max(2, min(int(cfg.cv_folds), min_class_count, 5))
+                raw_cv = StratifiedKFold(n_splits=raw_folds, shuffle=True, random_state=42)
+            else:
+                raw_folds = max(2, min(int(cfg.cv_folds), len(df_raw) // 3, 5))
+                raw_cv = KFold(n_splits=raw_folds, shuffle=True, random_state=42)
+        else:
+            y_raw = y_raw_series.astype(float).to_numpy()
+            raw_folds = max(2, min(int(cfg.cv_folds), len(df_raw) // 3, 5))
+            raw_cv = KFold(n_splits=raw_folds, shuffle=True, random_state=42)
+
+        raw_results = _evaluate_suite(
+            X_raw, y_raw, raw_preprocessor, task_type, raw_cv, handle_imbalance=False, selected_algos=req.algorithms
+        )
+
+        # ── 2. PREPROCESSED DATASET (User's Recommended / Guided / Custom pipeline) ──
+        df_prep = df_raw.copy()
+        if cfg.drop_duplicates:
+            df_prep = df_prep.drop_duplicates().reset_index(drop=True)
+
+        drop_set = [c for c in cfg.drop_columns if c in df_prep.columns and c != req.target_column]
+        if drop_set:
+            df_prep = df_prep.drop(columns=drop_set)
+
+        feature_cols = [c for c in df_prep.columns if c != req.target_column]
+        if not feature_cols:
+            raise ValueError("All feature columns were dropped! Keep at least 1 feature column.")
+
+        # Dirty numeric parsing
+        if cfg.parse_dirty_numeric:
+            for c in feature_cols:
+                if _is_dirty_numeric(df_prep[c]):
+                    df_prep[c] = df_prep[c].apply(extract_number)
+
+        if cfg.numeric_imputation == "drop_rows":
+            num_check = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df_prep[c])]
+            if num_check:
+                df_prep = df_prep.dropna(subset=num_check).reset_index(drop=True)
+        if cfg.categorical_imputation == "drop_rows":
+            cat_check = [c for c in feature_cols if not pd.api.types.is_numeric_dtype(df_prep[c])]
+            if cat_check:
+                df_prep = df_prep.dropna(subset=cat_check).reset_index(drop=True)
+
+        if len(df_prep) < 6:
+            raise ValueError("Too few rows remain after row-dropping filters (<6 rows). Switch imputation away from 'drop_rows' or uncheck duplicate removal.")
+
+        X_prep = df_prep[feature_cols].copy()
+        prep_num_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(X_prep[c])]
+        prep_cat_cols = [c for c in feature_cols if c not in prep_num_cols]
+
+        for c in prep_cat_cols:
+            # Cap extreme cardinality for safe OneHot memory usage
+            s_str = X_prep[c].where(X_prep[c].notna(), np.nan)
+            top_vals = s_str.dropna().astype(str).value_counts().nlargest(20).index
+            X_prep[c] = s_str.apply(lambda v: str(v) if pd.notna(v) and str(v) in top_vals else ("Other" if pd.notna(v) else np.nan))
+
+        num_steps = []
+        imp_strat = cfg.numeric_imputation if cfg.numeric_imputation in ("median", "mean", "most_frequent") else "median"
+        num_steps.append(("imputer", SimpleImputer(strategy=imp_strat)))
+        if cfg.outlier_strategy == "iqr_clip":
+            num_steps.append(("iqr_clip", FunctionTransformer(_iqr_clip_array)))
+        if cfg.skew_transform == "yeo_johnson":
+            num_steps.append(("power", PowerTransformer(method="yeo-johnson", standardize=False)))
+        if cfg.scaling == "standard":
+            num_steps.append(("scaler", StandardScaler()))
+        elif cfg.scaling == "robust":
+            num_steps.append(("scaler", RobustScaler()))
+        elif cfg.scaling == "minmax":
+            num_steps.append(("scaler", MinMaxScaler()))
+
+        cat_steps = []
+        if cfg.categorical_imputation == "constant_unknown":
+            cat_steps.append(("imputer", SimpleImputer(strategy="constant", fill_value="Unknown")))
+        else:
+            cat_steps.append(("imputer", SimpleImputer(strategy="most_frequent")))
+
+        if cfg.encoding == "ordinal":
+            cat_steps.append(("encoder", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)))
+        else:
+            cat_steps.append(("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)))
+
+        prep_transformers = []
+        if prep_num_cols:
+            prep_transformers.append(("num", Pipeline(num_steps), prep_num_cols))
+        if prep_cat_cols:
+            prep_transformers.append(("cat", Pipeline(cat_steps), prep_cat_cols))
+        prep_preprocessor = ColumnTransformer(prep_transformers)
+
+        if task_type == "classification":
+            le_p = LabelEncoder()
+            y_prep = le_p.fit_transform(df_prep[req.target_column].astype(str))
+            min_c = int(pd.Series(y_prep).value_counts().min())
+            if min_c >= 2:
+                prep_folds = max(2, min(int(cfg.cv_folds), min_c, 5))
+                prep_cv = StratifiedKFold(n_splits=prep_folds, shuffle=True, random_state=42)
+            else:
+                prep_folds = max(2, min(int(cfg.cv_folds), len(df_prep) // 3, 5))
+                prep_cv = KFold(n_splits=prep_folds, shuffle=True, random_state=42)
+        else:
+            y_prep = df_prep[req.target_column].astype(float).to_numpy()
+            prep_folds = max(2, min(int(cfg.cv_folds), len(df_prep) // 3, 5))
+            prep_cv = KFold(n_splits=prep_folds, shuffle=True, random_state=42)
+
+        prep_results = _evaluate_suite(
+            X_prep, y_prep, prep_preprocessor, task_type, prep_cv, handle_imbalance=cfg.handle_imbalance, selected_algos=req.algorithms
+        )
+
+        # Combine side-by-side comparison
+        raw_map = {r["algorithm"]: r for r in raw_results}
+        comparison = []
+        for p in prep_results:
+            algo = p["algorithm"]
+            r = raw_map.get(algo, {})
+            raw_score = r.get("primary_metric")
+            prep_score = p.get("primary_metric")
+            delta = None
+            if raw_score is not None and prep_score is not None:
+                delta = round(prep_score - raw_score, 4 if task_type == "regression" else 2)
+            comparison.append({
+                "algorithm": algo,
+                "raw": r,
+                "preprocessed": p,
+                "raw_score": raw_score,
+                "preprocessed_score": prep_score,
+                "delta": delta,
+                "overfit_gap": p.get("overfit_gap"),
+                "fit_time_ms": p.get("fit_time_ms"),
+            })
+
+        valid_comp = [c for c in comparison if c["preprocessed_score"] is not None]
+        best_entry = max(valid_comp, key=lambda x: x["preprocessed_score"]) if valid_comp else None
+        best_algo_name = best_entry["algorithm"] if best_entry else "Random Forest"
+
+        # Grounded DS critique (LLM with deterministic fallback)
+        ds_explanation = ""
+        try:
+            prompt_payload = [
+                {
+                    "algorithm": c["algorithm"],
+                    "raw_score": c["raw_score"],
+                    "preprocessed_score": c["preprocessed_score"],
+                    "delta": c["delta"],
+                    "overfit_gap": c["overfit_gap"],
+                }
+                for c in comparison
+            ]
+            prompt = f"""You are a Senior Data Scientist. Explain the Raw vs. Preprocessed algorithm benchmark results below.
+Task: {task_type.upper()} on target '{req.target_column}'.
+Applied preprocessing: {cfg.model_dump()}
+Metrics ({'Weighted F1 %' if task_type == 'classification' else 'R² Score'}):
+{json.dumps(prompt_payload, indent=2)}
+
+Give a concise 3-4 bullet explanation grounded strictly in the numbers above:
+- Which model won and why
+- Which models benefited most from preprocessing (e.g., scaling/encoding/outlier handling)
+- Any overfitting warning if overfit_gap is high."""
+            llm_res = invoke_llm([HumanMessage(content=prompt)], temperature=0.2, max_tokens=600)
+            ds_explanation = llm_res["content"]
+        except Exception:
+            if best_entry:
+                unit = "% F1" if task_type == "classification" else " R²"
+                sign = "+" if (best_entry.get("delta") or 0) >= 0 else ""
+                ds_explanation = (
+                    f"**Top Model:** {best_algo_name} achieved **{best_entry['preprocessed_score']}{unit}** "
+                    f"({sign}{best_entry.get('delta', 0)}{unit} vs. raw baseline) across {prep_folds}-fold CV."
+                )
+
+        # Cleaned CSV preview (first 500 rows)
+        cleaned_csv = df_prep.head(500).to_csv(index=False)
+
+        return {
+            "success": True,
+            "task_type": task_type,
+            "metric_label": "Weighted F1 (%)" if task_type == "classification" else "R² Score",
+            "raw_rows": len(df_raw),
+            "preprocessed_rows": len(df_prep),
+            "features_used": feature_cols,
+            "dropped_columns": drop_set,
+            "cv_folds": prep_folds,
+            "comparison": comparison,
+            "best_model": best_entry,
+            "ds_explanation": ds_explanation,
+            "generated_python_code": _generate_pipeline_code(
+                req.target_column, task_type, cfg, prep_num_cols, prep_cat_cols, best_algo_name
+            ),
+            "cleaned_csv": cleaned_csv,
+        }
+    except Exception as e:
+        print("Benchmark Error:", traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))

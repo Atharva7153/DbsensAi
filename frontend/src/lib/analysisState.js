@@ -389,6 +389,168 @@ export const DATASETS = {
         tokens: 36
       }
     ]
+  },
+  'Financial Dataset': {
+    name: 'Financial Dataset',
+    type: 'Banking & Fraud Analytics',
+    icon: 'Landmark',
+    tablesCount: 2,
+    columnsCount: 9,
+    relationshipsCount: 1,
+    totalRecords: 120000,
+    totalSize: '18.4 MB',
+    qualityScore: 93,
+    anomaliesCount: 1,
+    vectorCount: 4,
+    columnTypesBreakdown: [
+      { name: 'VARCHAR', count: 4, percentage: 44.4 },
+      { name: 'DECIMAL', count: 3, percentage: 33.3 },
+      { name: 'TIMESTAMP', count: 2, percentage: 22.3 }
+    ],
+    businessMetrics: {
+      monthlyRevenue: [
+        { month: 'Jan', revenue: 120000, orders: 3100 },
+        { month: 'Feb', revenue: 145000, orders: 3400 },
+        { month: 'Mar', revenue: 168000, orders: 3900 }
+      ],
+      salesByCategory: [
+        { name: 'Wire Transfer', value: 48 },
+        { name: 'Card Payment', value: 37 },
+        { name: 'ACH', value: 15 }
+      ]
+    },
+    tables: [
+      {
+        name: 'Accounts',
+        size: '4.2 MB',
+        records: 40000,
+        quality: 95,
+        primaryKey: 'account_id',
+        columnsCount: 4,
+        columns: [
+          { name: 'account_id', type: 'VARCHAR', pk: true, fk: false, nullable: false },
+          { name: 'account_type', type: 'VARCHAR', pk: false, fk: false, nullable: false },
+          { name: 'balance', type: 'DECIMAL', pk: false, fk: false, nullable: false },
+          { name: 'risk_score', type: 'DECIMAL', pk: false, fk: false, nullable: true }
+        ],
+        sampleRows: [
+          { account_id: 'acc_101', account_type: 'Checking', balance: 12450.5, risk_score: 0.12 },
+          { account_id: 'acc_102', account_type: 'Savings', balance: 88900.0, risk_score: 0.05 },
+          { account_id: 'acc_103', account_type: 'Business', balance: 240100.0, risk_score: 0.42 }
+        ]
+      },
+      {
+        name: 'Transactions',
+        size: '14.2 MB',
+        records: 80000,
+        quality: 91,
+        primaryKey: 'tx_id',
+        columnsCount: 5,
+        columns: [
+          { name: 'tx_id', type: 'VARCHAR', pk: true, fk: false, nullable: false },
+          { name: 'account_id', type: 'VARCHAR', pk: false, fk: true, references: 'Accounts.account_id', nullable: false },
+          { name: 'channel', type: 'VARCHAR', pk: false, fk: false, nullable: false },
+          { name: 'amount', type: 'DECIMAL', pk: false, fk: false, nullable: false },
+          { name: 'is_flagged', type: 'INT', pk: false, fk: false, nullable: false }
+        ],
+        sampleRows: [
+          { tx_id: 'tx_1', account_id: 'acc_101', channel: 'Card Payment', amount: 149.25, is_flagged: 0 },
+          { tx_id: 'tx_2', account_id: 'acc_103', channel: 'Wire Transfer', amount: 45200.0, is_flagged: 1 }
+        ]
+      }
+    ],
+    relationships: [
+      { from: 'Transactions', fromCol: 'account_id', to: 'Accounts', toCol: 'account_id', type: 'Many-to-One', cardinality: 'n:1', status: 'Explicit FK' }
+    ],
+    insights: [
+      {
+        id: 'ins-f1',
+        title: 'High-Value Wire Transfers Flagged',
+        description: 'Wire transfers above $40,000 correlate with elevated risk_score entries in Accounts.',
+        confidence: 91,
+        severity: 'warning',
+        type: 'anomaly',
+        affectedTable: 'Transactions'
+      }
+    ],
+    ragChunks: [
+      { id: 'chunk-f1', title: 'Accounts & Transactions Schema', category: 'SCHEMA', content: 'Accounts(account_id, account_type, balance, risk_score); Transactions(tx_id, account_id, channel, amount, is_flagged).', tokens: 24 }
+    ]
+  },
+  'University Dataset': {
+    name: 'University Dataset',
+    type: 'Higher Education & Enrollments',
+    icon: 'GraduationCap',
+    tablesCount: 2,
+    columnsCount: 8,
+    relationshipsCount: 1,
+    totalRecords: 32000,
+    totalSize: '5.1 MB',
+    qualityScore: 94,
+    anomaliesCount: 0,
+    vectorCount: 3,
+    columnTypesBreakdown: [
+      { name: 'VARCHAR', count: 5, percentage: 62.5 },
+      { name: 'DECIMAL', count: 2, percentage: 25.0 },
+      { name: 'INT', count: 1, percentage: 12.5 }
+    ],
+    businessMetrics: {
+      monthlyRevenue: [
+        { month: 'Fall', revenue: 4200, orders: 4200 },
+        { month: 'Spring', revenue: 3950, orders: 3950 },
+        { month: 'Summer', revenue: 1400, orders: 1400 }
+      ],
+      salesByCategory: [
+        { name: 'Computer Science', value: 42 },
+        { name: 'Business', value: 33 },
+        { name: 'Engineering', value: 25 }
+      ]
+    },
+    tables: [
+      {
+        name: 'Students',
+        size: '2.1 MB',
+        records: 12000,
+        quality: 96,
+        primaryKey: 'student_id',
+        columnsCount: 4,
+        columns: [
+          { name: 'student_id', type: 'VARCHAR', pk: true, fk: false, nullable: false },
+          { name: 'department', type: 'VARCHAR', pk: false, fk: false, nullable: false },
+          { name: 'gpa', type: 'DECIMAL', pk: false, fk: false, nullable: false },
+          { name: 'credits_completed', type: 'INT', pk: false, fk: false, nullable: false }
+        ],
+        sampleRows: [
+          { student_id: 'stu_01', department: 'Computer Science', gpa: 3.82, credits_completed: 96 },
+          { student_id: 'stu_02', department: 'Engineering', gpa: 3.45, credits_completed: 72 }
+        ]
+      },
+      {
+        name: 'Enrollments',
+        size: '3.0 MB',
+        records: 20000,
+        quality: 92,
+        primaryKey: 'enroll_id',
+        columnsCount: 4,
+        columns: [
+          { name: 'enroll_id', type: 'VARCHAR', pk: true, fk: false, nullable: false },
+          { name: 'student_id', type: 'VARCHAR', pk: false, fk: true, references: 'Students.student_id', nullable: false },
+          { name: 'course_code', type: 'VARCHAR', pk: false, fk: false, nullable: false },
+          { name: 'grade_points', type: 'DECIMAL', pk: false, fk: false, nullable: false }
+        ],
+        sampleRows: [
+          { enroll_id: 'enr_101', student_id: 'stu_01', course_code: 'CS401', grade_points: 4.0 },
+          { enroll_id: 'enr_102', student_id: 'stu_02', course_code: 'ENG210', grade_points: 3.3 }
+        ]
+      }
+    ],
+    relationships: [
+      { from: 'Enrollments', fromCol: 'student_id', to: 'Students', toCol: 'student_id', type: 'Many-to-One', cardinality: 'n:1', status: 'Explicit FK' }
+    ],
+    insights: [],
+    ragChunks: [
+      { id: 'chunk-u1', title: 'Students & Enrollments Schema', category: 'SCHEMA', content: 'Students(student_id, department, gpa, credits_completed); Enrollments(enroll_id, student_id, course_code, grade_points).', tokens: 20 }
+    ]
   }
 }
 
@@ -431,19 +593,27 @@ export const EMPTY_ANALYSIS = {
   }))
 }
 
+export function isCustomDatasetKey(datasetKey) {
+  return ['Custom CSV', 'Custom Database', 'Custom JSON', 'SQL Dump'].includes(datasetKey)
+}
+
 export function createAnalysisForDataset(datasetKey = 'E-Commerce Dataset', customDetails = null) {
-  const isCustom = datasetKey === 'Custom CSV' || datasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(datasetKey)
   const targetCustom = customDetails?.customData || customDetails
   const baseData = isCustom ? (targetCustom || {}) : (DATASETS[datasetKey] || DATASETS['E-Commerce Dataset'])
   
-  const tables = isCustom ? (targetCustom?.tables || [{
+  const rawTables = isCustom ? (targetCustom?.tables || [{
     name: targetCustom?.name || 'Uploaded Table',
     columns: targetCustom?.columns || [],
-    records: targetCustom?.totalRecords || 150,
-    size: targetCustom?.size || '1.2 MB',
-    quality: 98,
-    sampleRows: targetCustom?.sampleRows || []
+    records: targetCustom?.totalRecords || 0,
+    size: targetCustom?.size || '0 KB',
+    sampleRows: (targetCustom?.sampleRows || []).slice(0, 50)
   }]) : (baseData.tables || [])
+
+  const tables = rawTables.map(t => ({
+    ...t,
+    sampleRows: Array.isArray(t.sampleRows) ? t.sampleRows.slice(0, 50) : []
+  }))
 
   return {
     ...EMPTY_ANALYSIS,
@@ -451,18 +621,20 @@ export function createAnalysisForDataset(datasetKey = 'E-Commerce Dataset', cust
     status: 'processing',
     dataset: customDetails?.name || baseData.name || 'Uploaded Dataset',
     datasetKey: datasetKey,
+    dbConfig: targetCustom?.dbConfig || null,
+    workspaceId: targetCustom?.workspaceId || null,
     updatedAt: new Date().toISOString(),
     progress: 0,
     activeAgent: 0,
     completedAgents: [],
     metrics: {
       tables: tables.length,
-      relationships: isCustom ? (targetCustom?.relationshipsCount || 0) : (baseData.relationshipsCount || 0),
-      quality: isCustom ? (targetCustom?.qualityScore || 98) : (baseData.qualityScore || 91),
-      anomalies: isCustom ? (targetCustom?.anomaliesCount || 0) : (baseData.anomaliesCount || 0),
-      embeddings: isCustom ? (targetCustom?.ragChunks?.length || 150) : (baseData.vectorCount || 100),
-      totalRecords: isCustom ? (targetCustom?.totalRecords || 150) : (baseData.totalRecords || 1000),
-      totalSize: isCustom ? (targetCustom?.totalSize || targetCustom?.size || '1.2 MB') : (baseData.totalSize || '42.5 GB')
+      relationships: isCustom ? (targetCustom?.relationshipsCount ?? (targetCustom?.relationships?.length || 0)) : (baseData.relationshipsCount || 0),
+      quality: isCustom ? (targetCustom?.qualityScore ?? 100) : (baseData.qualityScore || 91),
+      anomalies: isCustom ? (targetCustom?.anomaliesCount ?? 0) : (baseData.anomaliesCount || 0),
+      embeddings: isCustom ? (targetCustom?.ragChunks?.length || 0) : (baseData.vectorCount || 0),
+      totalRecords: isCustom ? (targetCustom?.totalRecords ?? 0) : (baseData.totalRecords || 0),
+      totalSize: isCustom ? (targetCustom?.totalSize || targetCustom?.size || '—') : (baseData.totalSize || '—')
     },
     columnTypesBreakdown: isCustom ? (targetCustom?.columnTypesBreakdown || []) : (baseData.columnTypesBreakdown || []),
     tables: tables,
@@ -473,11 +645,10 @@ export function createAnalysisForDataset(datasetKey = 'E-Commerce Dataset', cust
     dynamicCharts: isCustom ? (targetCustom?.dynamicCharts || []) : (baseData.dynamicCharts || []),
     agents: AGENT_PIPELINE_STEPS.map((agent) => ({
       name: agent.name,
-      summary: `Completed processing for ${customDetails?.name || baseData.name || 'Dataset'}`,
+      summary: `Queued for ${customDetails?.name || baseData.name || 'Dataset'}`,
       output: {}
     })),
-    // Store original custom data for completeAnalysis to use
-    customData: isCustom ? targetCustom : null
+    customData: isCustom ? { ...targetCustom, tables } : null
   }
 }
 
@@ -486,7 +657,7 @@ export function createDemoAnalysis(datasetKey = 'E-Commerce Dataset') {
 }
 
 export function completeAnalysis(state) {
-  const isCustom = state.datasetKey === 'Custom CSV' || state.datasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(state.datasetKey)
   const baseData = isCustom ? (state.customData || {}) : (DATASETS[state.datasetKey] || DATASETS['E-Commerce Dataset'])
 
   const agentOutputs = AGENT_PIPELINE_STEPS.map((agent) => ({
@@ -508,12 +679,12 @@ export function completeAnalysis(state) {
     updatedAt: new Date().toISOString(),
     metrics: {
       ...state.metrics,
-      tables: isCustom ? (state.tables?.length || baseData.tables?.length || 1) : (baseData.tablesCount || 0),
-      relationships: isCustom ? (state.relationships?.length || 0) : (baseData.relationshipsCount || 0),
-      quality: isCustom ? (state.metrics?.quality || 98) : (baseData.qualityScore || 85),
-      anomalies: isCustom ? (state.metrics?.anomalies || 0) : (baseData.anomaliesCount || 0),
-      embeddings: isCustom ? (state.metrics?.embeddings || 150) : (baseData.vectorCount || 100),
-      totalRecords: isCustom ? (state.metrics?.totalRecords || baseData.totalRecords || 0) : (baseData.totalRecords || 100)
+      tables: isCustom ? (state.tables?.length || baseData.tables?.length || 0) : (baseData.tablesCount || 0),
+      relationships: isCustom ? (state.relationships?.length ?? state.metrics?.relationships ?? 0) : (baseData.relationshipsCount || 0),
+      quality: isCustom ? (state.metrics?.quality ?? baseData.qualityScore ?? 100) : (baseData.qualityScore || 85),
+      anomalies: isCustom ? (state.metrics?.anomalies ?? 0) : (baseData.anomaliesCount || 0),
+      embeddings: isCustom ? (state.ragChunks?.length ?? state.metrics?.embeddings ?? 0) : (baseData.vectorCount || 0),
+      totalRecords: isCustom ? (state.metrics?.totalRecords ?? baseData.totalRecords ?? 0) : (baseData.totalRecords || 0)
     },
     columnTypesBreakdown: isCustom ? (state.columnTypesBreakdown || baseData.columnTypesBreakdown || []) : (baseData.columnTypesBreakdown || state.columnTypesBreakdown || []),
     tables: isCustom ? (state.tables?.length ? state.tables : (baseData.tables || [])) : (baseData.tables || state.tables || []),
@@ -546,9 +717,41 @@ export function loadAnalysis() {
 
 export function saveAnalysis(state) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+    const compactTables = Array.isArray(state.tables)
+      ? state.tables.map(t => ({
+          ...t,
+          sampleRows: Array.isArray(t.sampleRows) ? t.sampleRows.slice(0, 30) : t.sampleRows
+        }))
+      : state.tables
+    const compactState = {
+      ...state,
+      tables: compactTables,
+      customData: state.customData
+        ? {
+            ...state.customData,
+            sampleRows: Array.isArray(state.customData.sampleRows) ? state.customData.sampleRows.slice(0, 30) : undefined,
+            tables: Array.isArray(state.customData.tables)
+              ? state.customData.tables.map(t => ({
+                  ...t,
+                  sampleRows: Array.isArray(t.sampleRows) ? t.sampleRows.slice(0, 30) : t.sampleRows
+                }))
+              : state.customData.tables
+          }
+        : state.customData
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactState))
   } catch (err) {
-    console.error('Failed to save state:', err)
+    console.warn('localStorage quota hit, saving lightweight metadata only:', err)
+    try {
+      const minimalState = {
+        ...state,
+        tables: (state.tables || []).map(t => ({ ...t, sampleRows: (t.sampleRows || []).slice(0, 5) })),
+        customData: state.customData ? { ...state.customData, sampleRows: [], tables: [] } : null
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(minimalState))
+    } catch (innerErr) {
+      console.error('Failed to save minimal state:', innerErr)
+    }
   }
 }
 
@@ -560,69 +763,49 @@ export function clearAnalysis() {
 
 export function queryRAGKnowledgeBase(queryText, currentDatasetKey = 'E-Commerce Dataset') {
   const analysis = loadAnalysis()
-  const isCustom = analysis.datasetKey === 'Custom CSV' || Boolean(analysis.customData)
+  const isCustom = isCustomDatasetKey(analysis.datasetKey) || Boolean(analysis.customData)
   
   if (isCustom && analysis.customData) {
-    const customTable = analysis.customData.tables?.[0]
+    const customTable = analysis.tables?.[0] || analysis.customData.tables?.[0]
     const sampleRows = customTable?.sampleRows || analysis.customData.sampleRows || []
     const cols = customTable?.columns || (sampleRows.length > 0 ? Object.keys(sampleRows[0]) : [])
     const colNames = cols.map(c => typeof c === 'string' ? c : (c.name || 'Column'))
 
     const lowerQuery = queryText.toLowerCase()
-    
-    // Find matching columns
     const matchedCols = colNames.filter(c => lowerQuery.includes(c.toLowerCase()))
     
-    let synthesizedAnswer = `Grounded RAG Analysis for dataset '${customTable?.name || 'Custom CSV'}':\n\n• Dataset contains ${analysis.customData.totalRecords || sampleRows.length || 150} records across attributes: ${colNames.join(', ')}.\n`
+    let synthesizedAnswer = `Offline schema summary for **${customTable?.name || 'Custom Dataset'}** (backend AI server unreachable):\n\n- Columns (${colNames.length}): ${colNames.join(', ')}\n- Total records: ${analysis.metrics?.totalRecords ?? analysis.customData.totalRecords ?? sampleRows.length}`
 
     if (matchedCols.length > 0) {
       const topCol = matchedCols[0]
-      const sampleVals = sampleRows.slice(0, 3).map(r => r[topCol]).filter(Boolean).join("', '")
-      synthesizedAnswer += `• Specifically analyzing attribute '${topCol}': sample entries include '${sampleVals}'.`
-    } else if (lowerQuery.includes('quality') || lowerQuery.includes('missing') || lowerQuery.includes('issue')) {
-      synthesizedAnswer += `• Data Quality Audit: 100% attribute integrity verified with 0 critical referential errors found in ChromaDB vector store.`
-    } else {
-      synthesizedAnswer += `• Semantic vector search matched schema vector embeddings with 98% cosine similarity.`
+      const sampleVals = sampleRows.slice(0, 3).map(r => r[topCol]).filter(v => v != null).join("', '")
+      if (sampleVals) synthesizedAnswer += `\n- Sample values for \`${topCol}\`: '${sampleVals}'`
     }
-
-    const customChunks = [
-      {
-        id: 'chunk-c1',
-        title: `Dataset Schema Definition (${customTable?.name || 'CSV Table'})`,
-        content: `Table '${customTable?.name || 'Uploaded CSV'}' containing attributes: ${colNames.join(', ')}. Total records: ${analysis.customData.totalRecords || sampleRows.length || 150}.`,
-        similarity: 0.98
-      },
-      {
-        id: 'chunk-c2',
-        title: `Sample Value Vector Distribution (${colNames[0] || 'Attribute'})`,
-        content: `Embeddings derived from attribute '${colNames[0] || 'Column'}'. Sample values: ${sampleRows.slice(0, 3).map(r => r[colNames[0]]).filter(Boolean).join(', ')}.`,
-        similarity: 0.95
-      }
-    ]
 
     return {
       query: queryText,
       answer: synthesizedAnswer,
-      confidence: 96,
-      dataset: customTable?.name || 'Custom CSV Dataset',
-      retrievedChunks: customChunks
+      confidence: 70,
+      provider: 'Offline Schema Fallback',
+      dataset: customTable?.name || 'Custom Dataset',
+      retrievedChunks: []
     }
   }
 
-  // Fallback for demo datasets
   const baseData = DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset']
   const matchedChunks = (baseData.ragChunks || []).slice(0, 3)
 
   return {
     query: queryText,
-    answer: `Grounded Gemini RAG Analysis for query "${queryText}": Analyzed ${baseData.tablesCount || 4} tables across ${baseData.name}. Retrieved top ${matchedChunks.length} semantic vector chunks from ChromaDB.`,
-    confidence: 94,
+    answer: `Offline demo summary for **${baseData.name}**: ${baseData.tablesCount || 0} tables available. Connect the backend server for live SQL & AI queries.`,
+    confidence: 75,
+    provider: 'Offline Demo Fallback',
     dataset: baseData.name,
     retrievedChunks: matchedChunks.map(c => ({
       id: c.id,
       title: c.title || 'Schema Chunk',
       content: c.content,
-      similarity: c.relevance || 0.95
+      similarity: c.relevance || 0.9
     }))
   }
 }

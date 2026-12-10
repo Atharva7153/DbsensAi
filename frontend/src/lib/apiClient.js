@@ -1,145 +1,137 @@
 import axios from 'axios'
 
-// Helper to get custom AI gateway URL from local storage
+const WORKSPACE_KEY = 'dbsense.workspaceId'
+const AUTH_TOKEN_KEY = 'dbsense.authToken'
+
+export function getWorkspaceId() {
+  try {
+    let id = localStorage.getItem(WORKSPACE_KEY)
+    if (!id) {
+      id = `ws_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`
+      localStorage.setItem(WORKSPACE_KEY, id)
+    }
+    return id
+  } catch {
+    return 'default'
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) localStorage.setItem(AUTH_TOKEN_KEY, token)
+    else localStorage.removeItem(AUTH_TOKEN_KEY)
+  } catch {}
+}
+
+export function getAuthToken() {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || null
+  } catch {
+    return null
+  }
+}
+
 const getCustomAiGatewayUrl = () => {
   try {
-    return localStorage.getItem('aiGatewayUrl') || null;
-  } catch (e) {
-    return null;
+    return localStorage.getItem('aiGatewayUrl') || null
+  } catch {
+    return null
   }
-};
+}
 
-const PORTS = [5006, 5001, 5002, 5005, 5000, 5003]
+const API_BASE_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
 
-// Use Vercel/Vite environment variable if provided
-const API_BASE_URL = import.meta.env.VITE_API_URL || ''
+export function buildApiUrl(endpoint) {
+  return API_BASE_URL ? `${API_BASE_URL}${endpoint}` : endpoint
+}
 
-/**
- * Helper to check if a response is a valid API JSON response
- */
+export function buildApiHeaders(extraHeaders = {}) {
+  const headers = {
+    'x-workspace-id': getWorkspaceId(),
+    ...extraHeaders
+  }
+  const token = getAuthToken()
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  const customAiUrl = getCustomAiGatewayUrl()
+  if (customAiUrl) headers['x-ai-gateway-url'] = customAiUrl
+  return headers
+}
+
 function isValidApiResponse(response) {
-  if (!response) return false;
-  
-  // If it's a 4xx or 5xx, but it's HTML, it's likely a proxy/web server error page, not our API
-  if (response.status >= 400 && typeof response.data === 'string' && response.data.trim().toLowerCase().startsWith('<html')) {
-    return false;
+  if (!response) return false
+  if (
+    response.status >= 400 &&
+    typeof response.data === 'string' &&
+    response.data.trim().toLowerCase().startsWith('<html')
+  ) {
+    return false
   }
-  
-  // Accept JSON responses < 500 or 500 errors with JSON details
-  if (response.status >= 500 && response.headers && response.headers['content-type'] && response.headers['content-type'].includes('application/json')) {
-    return true;
+  if (
+    response.status >= 500 &&
+    response.headers &&
+    response.headers['content-type'] &&
+    response.headers['content-type'].includes('application/json')
+  ) {
+    return true
   }
-
-  return response.status < 500;
+  return response.status < 500
 }
 
-/**
- * Robust API POST request helper that probes all candidate backend ports.
- * @param {string} endpoint - API path (e.g. '/api/upload-csv')
- * @param {any} body - Request body or FormData
- * @param {object} config - Optional axios configuration
- * @returns {Promise<object>} Axios response object
- */
 export async function apiPost(endpoint, body, config = {}) {
+  const mergedConfig = {
+    ...config,
+    headers: buildApiHeaders(config.headers || {})
+  }
+
   let lastError = null
-
-  // Inject custom AI gateway URL if configured
-  const customAiUrl = getCustomAiGatewayUrl();
-  if (customAiUrl) {
-    config.headers = {
-      ...config.headers,
-      'x-ai-gateway-url': customAiUrl
-    };
-  }
-
-  // Debugging log to help users know if Vercel env var was injected properly
-  if (!API_BASE_URL) {
-    console.warn("⚠️ VITE_API_URL is missing. API calls will try relative paths and fallback to localhost. If you are on Vercel, make sure VITE_API_URL is set in Settings -> Environment Variables and you REDEPLOYED.");
-  }
-
-  // 1. Try configured endpoint or relative endpoint first
-  const urlToTry = API_BASE_URL ? `${API_BASE_URL.replace(/\/$/, '')}${endpoint}` : endpoint;
-  
+  const primaryUrl = buildApiUrl(endpoint)
   try {
-    const response = await axios.post(urlToTry, body, config)
-    if (isValidApiResponse(response)) {
-      return response
-    }
+    const response = await axios.post(primaryUrl, body, mergedConfig)
+    if (isValidApiResponse(response)) return response
   } catch (err) {
     lastError = err
-    if (isValidApiResponse(err.response)) {
-      return err.response
+    if (isValidApiResponse(err.response)) return err.response
+  }
+
+  // Single local backend fallback on port 5001 when running frontend standalone without proxy
+  if (!API_BASE_URL && window.location.port !== '5001') {
+    try {
+      const response = await axios.post(`http://localhost:5001${endpoint}`, body, mergedConfig)
+      if (isValidApiResponse(response)) return response
+    } catch (err) {
+      lastError = err
+      if (isValidApiResponse(err.response)) return err.response
     }
   }
 
-  // 2. Fallback for local development if the relative endpoint fails (only try if no strict VITE_API_URL is set)
-  if (!API_BASE_URL) {
-    for (const port of PORTS) {
-      try {
-        const response = await axios.post(`http://localhost:${port}${endpoint}`, body, config)
-        if (isValidApiResponse(response)) {
-          return response
-        }
-      } catch (err) {
-        lastError = err
-        if (isValidApiResponse(err.response)) {
-          return err.response
-        }
-      }
-    }
-  }
-  
-  throw lastError || new Error('Failed to connect to DBSense backend server. Check browser console for missing VITE_API_URL warnings.')
+  throw lastError || new Error('Failed to connect to DBSense backend server.')
 }
 
-/**
- * Robust API GET request helper
- */
 export async function apiGet(endpoint, config = {}) {
+  const mergedConfig = {
+    ...config,
+    headers: buildApiHeaders(config.headers || {})
+  }
+
   let lastError = null
-
-  // Inject custom AI gateway URL if configured
-  const customAiUrl = getCustomAiGatewayUrl();
-  if (customAiUrl) {
-    config.headers = {
-      ...config.headers,
-      'x-ai-gateway-url': customAiUrl
-    };
-  }
-
-  if (!API_BASE_URL) {
-    console.warn("⚠️ VITE_API_URL is missing.");
-  }
-
-  const urlToTry = API_BASE_URL ? `${API_BASE_URL.replace(/\/$/, '')}${endpoint}` : endpoint;
-  
+  const primaryUrl = buildApiUrl(endpoint)
   try {
-    const response = await axios.get(urlToTry, config)
-    if (isValidApiResponse(response)) {
-      return response
-    }
+    const response = await axios.get(primaryUrl, mergedConfig)
+    if (isValidApiResponse(response)) return response
   } catch (err) {
     lastError = err
-    if (isValidApiResponse(err.response)) {
-      return err.response
+    if (isValidApiResponse(err.response)) return err.response
+  }
+
+  if (!API_BASE_URL && window.location.port !== '5001') {
+    try {
+      const response = await axios.get(`http://localhost:5001${endpoint}`, mergedConfig)
+      if (isValidApiResponse(response)) return response
+    } catch (err) {
+      lastError = err
+      if (isValidApiResponse(err.response)) return err.response
     }
   }
 
-  if (!API_BASE_URL) {
-    for (const port of PORTS) {
-      try {
-        const response = await axios.get(`http://localhost:${port}${endpoint}`, config)
-        if (isValidApiResponse(response)) {
-          return response
-        }
-      } catch (err) {
-        lastError = err
-        if (isValidApiResponse(err.response)) {
-          return err.response
-        }
-      }
-    }
-  }
-  
   throw lastError || new Error('Failed to connect to DBSense backend server.')
 }

@@ -11,7 +11,7 @@ import {
   Table2, Columns, Hash, RefreshCw
 } from 'lucide-react'
 import { apiPost } from '../lib/apiClient'
-import { loadAnalysis, saveAnalysis, DATASETS } from '../lib/analysisState'
+import { loadAnalysis, saveAnalysis, DATASETS, isCustomDatasetKey } from '../lib/analysisState'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -340,7 +340,7 @@ export default function BusinessIntel() {
   const [suggFilter, setSuggFilter] = useState('all')
 
   const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
-  const isCustom = currentDatasetKey === 'Custom CSV' || currentDatasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(currentDatasetKey)
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
 
   const dynamicCharts = useMemo(() => analysis.dynamicCharts || analysis.customData?.dynamicCharts || [], [analysis])
@@ -423,10 +423,10 @@ export default function BusinessIntel() {
     if (dyn.length > 0) return dyn
     if (isCustom) return autoKpis
     return [
-      { title: 'Total Revenue', value: '$3.75M', icon: TrendingUp, color: 'primary' },
-      { title: 'Active Users', value: '56,000', icon: Users, color: 'secondary' },
-      { title: 'Total Orders', value: '108.4K', icon: Database, color: 'accent' },
-      { title: 'Quality Score', value: `${analysis.metrics?.quality || 91}%`, icon: Activity, color: 'primary' },
+      { title: 'Tables', value: allTables.length || datasetMeta?.tablesCount || 0, icon: Table2, color: 'primary' },
+      { title: 'Records', value: fmtNum(analysis.metrics?.totalRecords || datasetMeta?.totalRecords || sampleRows.length), icon: Users, color: 'secondary' },
+      { title: 'Relationships', value: analysis.relationships?.length || analysis.metrics?.relationships || 0, icon: Database, color: 'accent' },
+      { title: 'Quality Score', value: `${analysis.metrics?.quality ?? datasetMeta?.qualityScore ?? 100}%`, icon: Activity, color: 'primary' },
     ]
   }, [analysis, isCustom, autoKpis])
 

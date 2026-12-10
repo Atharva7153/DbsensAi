@@ -204,15 +204,48 @@ export default function UploadPage() {
       } finally {
         setIsUploading(false)
       }
-    } else {
-      // Fallback for other files
-      const customDetails = {
-        name: uploadedFile.name.replace(/\.[^/.]+$/, "") + ' (Uploaded)',
-        tablesCount: 14,
-        size: (uploadedFile.size / (1024 * 1024)).toFixed(1) + ' MB'
+    } else if (uploadedFile.name.toLowerCase().endsWith('.json')) {
+      setIsUploading(true)
+      setUploadError(null)
+      try {
+        const formData = new FormData()
+        formData.append('file', uploadedFile)
+        const response = await apiPost('/api/upload-json', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        })
+        if (response.data?.success) {
+          startAnalysis(response.data.datasetKey, response.data.customDetails)
+          navigate('/processing')
+        } else {
+          setUploadError(response.data?.error || 'Failed to upload JSON file.')
+        }
+      } catch (err) {
+        setUploadError(err.response?.data?.error || err.message || 'Failed to upload JSON file.')
+      } finally {
+        setIsUploading(false)
       }
-      startAnalysis('E-Commerce Dataset', customDetails)
-      navigate('/processing')
+    } else if (/\.(db|sqlite|sqlite3)$/i.test(uploadedFile.name)) {
+      setIsUploading(true)
+      setUploadError(null)
+      try {
+        const formData = new FormData()
+        formData.append('file', uploadedFile)
+        const response = await apiPost('/api/upload-sqlite', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        })
+        if (response.data?.success) {
+          startAnalysis(response.data.datasetKey, response.data.customDetails)
+          navigate('/processing')
+        } else {
+          setUploadError(response.data?.error || 'Failed to upload SQLite database.')
+        }
+      } catch (err) {
+        setUploadError(err.response?.data?.error || err.message || 'Failed to upload SQLite database.')
+      } finally {
+        setIsUploading(false)
+      }
+    } else {
+      setUploadError('Unsupported file type. Please upload a .csv, .json, .sql, .db, or .sqlite file.')
     }
   }
 

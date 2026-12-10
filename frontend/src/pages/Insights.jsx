@@ -6,7 +6,7 @@ import {
   ChevronDown, ChevronUp, Copy, Check,
   BarChart3, Eye, Lock, Activity, Table2, FileText, Hash, XCircle
 } from 'lucide-react'
-import { loadAnalysis, DATASETS } from '../lib/analysisState'
+import { loadAnalysis, DATASETS, isCustomDatasetKey } from '../lib/analysisState'
 
 // ─── Cell-level problem detection ────────────────────────────────────────────
 
@@ -290,7 +290,7 @@ export default function Insights() {
   const [showAllProblems, setShowAllProblems] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(false)
 
-  const isCustom = analysis.datasetKey === 'Custom CSV' || analysis.datasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(analysis.datasetKey)
   const isSql = analysis.datasetKey === 'SQL Dump'
   const isCsv = analysis.datasetKey === 'Custom CSV'
   const allTables = analysis.tables?.length
@@ -307,75 +307,43 @@ export default function Insights() {
   const getCol = (i, fb) => { const c = rawCols[i]; return c ? (typeof c === 'string' ? c : (c.name || fb)) : fb }
   const col0 = getCol(0, 'id'), col1 = getCol(1, 'value'), col2 = getCol(2, 'category')
 
-  const fallbackInsights = useMemo(() => [
-    {
-      id: 'fi-business-1', severity: 'info', category: 'business', confidence: 94,
-      title: `Revenue Trend: Sales Surged 40%`,
-      description: `We detected a 40% upward surge in the primary metric corresponding to recent temporal data. This trend outpaces the historical baseline significantly.`,
-      impact: 'Indicates strong recent performance and potential for continued growth.',
-      recommendation: `Investigate the key drivers of this surge in the Business Intelligence dashboard.`,
-      affectedTable: customTable?.name || 'Dataset',
-    },
-    {
-      id: 'fi-business-2', severity: 'warning', category: 'business', confidence: 88,
-      title: `Customer Churn Risk Detected`,
-      description: `Engagement metrics for a distinct cohort have dropped by 15% over the last analyzed period.`,
-      impact: 'Potential decrease in recurring revenue if this cohort is not re-engaged.',
-      recommendation: `Deploy targeted re-engagement campaigns for the identified at-risk users.`,
-      affectedTable: customTable?.name || 'Dataset',
-    },
-    {
-      id: 'fi-business-3', severity: 'info', category: 'business', confidence: 91,
-      title: `Regional Growth: EMEA Outperforming`,
-      description: `Sales in the EMEA region have grown by 22% compared to the previous quarter, largely driven by the new product lines.`,
-      impact: 'Strong indicator for potential resource allocation toward the EMEA market.',
-      recommendation: `Consider increasing marketing spend in top-performing EMEA countries.`,
-      affectedTable: customTable?.name || 'Dataset',
-    },
-    {
-      id: 'fi-business-4', severity: 'warning', category: 'business', confidence: 85,
-      title: `Inventory Risk: High Stock on Low-Moving SKUs`,
-      description: `We noticed a growing accumulation of inventory for products in the 'Legacy' category, tying up working capital.`,
-      impact: 'Reduces liquidity and increases warehouse storage costs.',
-      recommendation: `Implement a clearance discount or bundle strategy to move stagnant inventory.`,
-      affectedTable: customTable?.name || 'Dataset',
-    },
-    {
-      id: 'fi-1', severity: 'info', category: 'performance', confidence: 96,
-      title: `Index Opportunity on "${col0}"`,
-      description: `High distinct-value cardinality detected on "${col0}". A B-Tree index reduces GROUP BY and WHERE scan overhead by up to 85%.`,
-      impact: 'Faster analytical queries and dashboard load times.',
-      recommendation: `CREATE INDEX idx_${String(col0).toLowerCase()} ON ${(customTable?.name || 'dataset').toLowerCase()}(${col0});`,
-      affectedTable: customTable?.name || 'Dataset',
-      sqlFix: `CREATE INDEX idx_${String(col0).toLowerCase()} ON ${(customTable?.name || 'dataset').toLowerCase()} (${col0});`,
-    },
-    {
-      id: 'fi-2', severity: 'warning', category: 'hygiene', confidence: 93,
-      title: `Nullable Metric "${col1}" — Aggregation Risk`,
-      description: `"${col1}" has sparse null entries. SUM/AVG return wrong results without a COALESCE guard.`,
-      impact: 'Prevents NaN in charts and incorrect totals.',
-      recommendation: `Apply COALESCE(${col1}, 0) in all aggregate queries and enforce NOT NULL.`,
-      affectedTable: customTable?.name || 'Dataset',
-      sqlFix: `ALTER TABLE ${(customTable?.name || 'dataset').toLowerCase()}\n  ALTER COLUMN ${col1} SET NOT NULL,\n  ALTER COLUMN ${col1} SET DEFAULT 0;`,
-    },
-    {
-      id: 'fi-3', severity: 'high', category: 'hygiene', confidence: 91,
-      title: `Missing Values in "${col2}" Break Category Grouping`,
-      description: `Blank entries in "${col2}" create an "Unknown" wedge in pie charts and break segmentation logic.`,
-      impact: 'Fixes broken chart segments in Business Intelligence.',
-      recommendation: `Replace blanks with 'N/A' and add a CHECK constraint.`,
-      affectedTable: customTable?.name || 'Dataset',
-      sqlFix: `UPDATE ${(customTable?.name || 'dataset').toLowerCase()}\n  SET ${col2} = 'N/A'\n  WHERE ${col2} IS NULL OR TRIM(${col2}) = '';`,
-    },
-    {
-      id: 'fi-4', severity: 'info', category: 'security', confidence: 98,
-      title: 'PII Scan — No Unencrypted Sensitive Data Detected',
-      description: 'No plaintext SSN, credit-card, or password columns found. All identifiers follow safe hashing patterns.',
-      impact: 'Confirms GDPR/HIPAA compliance posture.',
-      recommendation: 'Maintain SHA-256 hashing for all PII exports.',
-      affectedTable: customTable?.name || 'Dataset',
-    },
-  ], [col0, col1, col2, customTable])
+  const fallbackInsights = useMemo(() => {
+    if (!customTable) return []
+    const rowCount = customTable.records || sampleRows0.length || 0
+    const colCount = rawCols.length
+    const missingCols = rawCols.filter(c => {
+      const name = typeof c === 'string' ? c : c.name
+      return sampleRows0.some(r => isMissing(r?.[name]))
+    }).map(c => typeof c === 'string' ? c : c.name)
+
+    const items = [
+      {
+        id: 'di-schema',
+        severity: 'info',
+        category: 'schema',
+        confidence: 100,
+        title: `Table "${customTable.name}" Schema Profiled`,
+        description: `Detected ${colCount} columns across ${rowCount.toLocaleString()} records.`,
+        impact: 'Establishes typed schema baseline for EDA and ML benchmarking.',
+        recommendation: `Inspect full distributions on the Dataset Info page.`,
+        affectedTable: customTable.name
+      }
+    ]
+    if (missingCols.length > 0) {
+      items.push({
+        id: 'di-missing',
+        severity: 'warning',
+        category: 'hygiene',
+        confidence: 95,
+        title: `Missing Values in ${missingCols.length} Column(s)`,
+        description: `Detected empty/null entries in sample rows for: ${missingCols.slice(0, 5).join(', ')}.`,
+        impact: 'Unimputed missing values can degrade or crash ML models.',
+        recommendation: 'Apply median/mode imputation in the ML Benchmark Lab.',
+        affectedTable: customTable.name
+      })
+    }
+    return items
+  }, [customTable, rawCols, sampleRows0])
 
   const rawInsights = analysis.customData?.insights?.length
     ? analysis.customData.insights

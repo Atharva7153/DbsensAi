@@ -1,18 +1,276 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { CheckCircle2, Zap, Brain, RefreshCw, GitBranch, Gauge, BarChart3, Eye, Trash2, ArrowRight, Play, Pause, Database, Layers, Upload } from 'lucide-react'
-import { clearAnalysis, completeAnalysis, loadAnalysis, saveAnalysis, AGENT_PIPELINE_STEPS } from '../lib/analysisState'
+import {
+  CheckCircle2, Zap, Brain, RefreshCw, GitBranch, Gauge, BarChart3,
+  Eye, Trash2, ArrowRight, Play, Pause, Database, Layers, Upload, AlertCircle
+} from 'lucide-react'
+import {
+  clearAnalysis, completeAnalysis, loadAnalysis, saveAnalysis,
+  AGENT_PIPELINE_STEPS, isCustomDatasetKey
+} from '../lib/analysisState'
 import { useNavigate, Link } from 'react-router-dom'
-import { apiPost } from '../lib/apiClient'
+import { apiPost, buildApiUrl, buildApiHeaders } from '../lib/apiClient'
+
+const AGENT_NAME_TO_IDX = {
+  master: 0,
+  schema: 1,
+  relationship: 2,
+  quality: 3,
+  rag: 4,
+  reasoning: 5,
+  visualization: 6
+}
 
 export default function Processing() {
   const [analysis, setAnalysis] = useState(() => loadAnalysis())
   const [isPaused, setIsPaused] = useState(false)
   const [liveTime, setLiveTime] = useState(0)
+  const [analysisError, setAnalysisError] = useState(null)
+  const [retryCount, setRetryCount] = useState(0)
   const navigate = useNavigate()
   const agentRefs = useRef([])
+  const startedRef = useRef(false)
 
-  // Empty State if no database uploaded
+  const activeAgent = analysis.activeAgent || 0
+  const completedAgents = analysis.completedAgents || []
+  const progress = analysis.progress || 0
+  const isCustom = isCustomDatasetKey(analysis.datasetKey)
+
+  const agentIcons = [Brain, GitBranch, Gauge, Eye, Database, Zap, BarChart3]
+
+  const updateAnalysis = useCallback((updater) => {
+    setAnalysis((current) => {
+      const next = updater(current)
+      saveAnalysis(next)
+      return next
+    })
+  }, [])
+
+  const resetAnalysis = () => {
+    clearAnalysis()
+    const fresh = loadAnalysis()
+    setAnalysis(fresh)
+    setAnalysisError(null)
+    startedRef.current = false
+  }
+
+  // Live Clock for currently running agent (declared unconditionally before any early return)
+  useEffect(() => {
+    if (!analysis?.hasAnalysis || analysis.status !== 'processing' || isPaused) return undefined
+    const liveTimer = setInterval(() => {
+      setLiveTime((prev) => prev + 0.1)
+    }, 100)
+    return () => clearInterval(liveTimer)
+  }, [analysis?.hasAnalysis, analysis?.status, isPaused, activeAgent])
+
+  // Auto-scroll when active agent changes
+  useEffect(() => {
+    setLiveTime(0)
+    if (analysis?.hasAnalysis && agentRefs.current[activeAgent]) {
+      setTimeout(() => {
+        agentRefs.current[activeAgent]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }, 100)
+    }
+  }, [activeAgent, analysis?.hasAnalysis])
+
+  // Demo-only progression (non-custom built-in datasets)
+  useEffect(() => {
+    if (!analysis?.hasAnalysis || analysis.status !== 'processing' || isPaused || isCustom) return undefined
+
+    if (activeAgent < AGENT_PIPELINE_STEPS.length) {
+      const timer = setTimeout(() => {
+        updateAnalysis((current) => {
+          if (!current.hasAnalysis || current.status !== 'processing') return current
+          const nextActiveAgent = current.activeAgent + 1
+          const nextCompleted = [...new Set([...current.completedAgents, current.activeAgent])]
+          const targetProgress = Math.round((nextActiveAgent / AGENT_PIPELINE_STEPS.length) * 100)
+
+          if (nextActiveAgent >= AGENT_PIPELINE_STEPS.length) {
+            return completeAnalysis({
+              ...current,
+              activeAgent: nextActiveAgent,
+              completedAgents: nextCompleted,
+              progress: 100
+            })
+          }
+
+          return {
+            ...current,
+            activeAgent: nextActiveAgent,
+            completedAgents: nextCompleted,
+            progress: Math.max(current.progress, targetProgress),
+            updatedAt: new Date().toISOString()
+          }
+        })
+      }, 650)
+      return () => clearTimeout(timer)
+    }
+    return undefined
+  }, [analysis?.hasAnalysis, analysis?.status, activeAgent, isPaused, isCustom, updateAnalysis])
+
+  // Real Backend SSE Streaming Analysis for Custom Datasets
+  useEffect(() => {
+    if (!analysis?.hasAnalysis || analysis.status !== 'processing' || isPaused || !isCustom) return undefined
+    if (startedRef.current) return undefined
+    startedRef.current = true
+
+    const applyPythonResults = (resultsPayload, agentTimes = {}) => {
+      const pyData = resultsPayload?.results || resultsPayload || {}
+      const pySchema = pyData.schema || {}
+      const tablesArray = Array.isArray(pySchema.tables)
+        ? pySchema.tables
+        : Object.values(pySchema.tables || {})
+      const relationships = Array.isArray(pyData.relationships)
+        ? pyData.relationships
+        : (pyData.relationships?.relationships || [])
+      const ragChunks = Array.isArray(pyData.rag?.chunks) ? pyData.rag.chunks : []
+
+      updateAnalysis((current) => {
+        const prevTables = current.tables || current.customData?.tables || []
+        const mergedTables = tablesArray.length > 0
+          ? tablesArray.map((t) => {
+              const existing = prevTables.find((pt) => pt.name === t.name)
+              return {
+                ...existing,
+                ...t,
+                records: t.row_count ?? existing?.records ?? 0,
+                columns: t.columns || existing?.columns || [],
+                sampleRows: (t.sample_rows || t.sampleRows || existing?.sampleRows || []).slice(0, 50)
+              }
+            })
+          : prevTables
+
+        const mergedCustom = {
+          ...(current.customData || {}),
+          tables: mergedTables,
+          relationships,
+          ragChunks,
+          ragStats: pyData.rag?.stats || current.customData?.ragStats,
+          insights: pyData.insights || current.customData?.insights,
+          qualityScore: pyData.quality?.overall_score ?? current.customData?.qualityScore ?? 100,
+          anomaliesCount: (pyData.quality?.anomalies || []).length,
+          tablesCount: pySchema.table_count || mergedTables.length,
+          columnsCount: pySchema.column_count || current.customData?.columnsCount || 0,
+          relationshipsCount: relationships.length,
+          totalRecords: mergedTables.reduce((acc, t) => acc + (t.records || t.row_count || 0), 0)
+        }
+
+        return completeAnalysis({
+          ...current,
+          tables: mergedTables,
+          relationships,
+          ragChunks,
+          insights: pyData.insights?.insights || current.insights || [],
+          agentTimes,
+          customData: mergedCustom,
+          metrics: {
+            ...current.metrics,
+            tables: mergedCustom.tablesCount,
+            relationships: relationships.length,
+            quality: mergedCustom.qualityScore,
+            anomalies: mergedCustom.anomaliesCount,
+            embeddings: ragChunks.length,
+            totalRecords: mergedCustom.totalRecords
+          }
+        })
+      })
+    }
+
+    const runRealPipeline = async () => {
+      setAnalysisError(null)
+      const dbCfg = analysis.dbConfig || analysis.customData?.dbConfig || { dbType: 'sqlite' }
+      const payload = {
+        ...dbCfg,
+        dbType: dbCfg.dbType || 'sqlite',
+        host: dbCfg.host || 'localhost',
+        dbName: dbCfg.dbName || 'dbsense.db',
+        username: dbCfg.username || '',
+        password: '',
+        filename: dbCfg.filename || '',
+        dynamicKpis: analysis.dynamicKpis || analysis.customData?.dynamicKpis || []
+      }
+
+      try {
+        // Mark Master Agent running
+        updateAnalysis((c) => ({ ...c, activeAgent: 1, completedAgents: [0], progress: 14 }))
+
+        const streamRes = await fetch(buildApiUrl('/api/analyze-stream'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...buildApiHeaders() },
+          body: JSON.stringify(payload)
+        })
+
+        if (!streamRes.ok || !streamRes.body) {
+          throw new Error(`Stream endpoint returned HTTP ${streamRes.status}`)
+        }
+
+        const reader = streamRes.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let completedReceived = false
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const parts = buffer.split('\n\n')
+          buffer = parts.pop() || ''
+
+          for (const chunk of parts) {
+            const line = chunk.trim()
+            if (!line.startsWith('data:')) continue
+            const jsonStr = line.replace(/^data:\s*/, '')
+            let evt = null
+            try { evt = JSON.parse(jsonStr) } catch { continue }
+
+            if (evt.type === 'progress') {
+              const doneNames = evt.completed_agents || []
+              const doneIndices = [0, ...doneNames.map((n) => AGENT_NAME_TO_IDX[n]).filter((i) => i !== undefined)]
+              const uniqueDone = [...new Set(doneIndices)]
+              const nextIdx = Math.min(AGENT_PIPELINE_STEPS.length - 1, Math.max(...uniqueDone, 0) + 1)
+              const pct = Math.min(95, Math.round((uniqueDone.length / AGENT_PIPELINE_STEPS.length) * 100))
+              updateAnalysis((c) => ({
+                ...c,
+                completedAgents: uniqueDone,
+                activeAgent: nextIdx,
+                progress: Math.max(c.progress || 0, pct),
+                agentTimes: evt.agent_times || c.agentTimes
+              }))
+            } else if (evt.type === 'complete') {
+              completedReceived = true
+              applyPythonResults(evt.results, evt.results?.agent_times || {})
+            } else if (evt.type === 'error') {
+              throw new Error(evt.error || 'AI pipeline reported an error.')
+            }
+          }
+        }
+
+        if (!completedReceived) {
+          // Fallback to non-streaming endpoint if SSE closed early
+          const aiRes = await apiPost('/api/analyze', payload)
+          if (aiRes.data?.success && aiRes.data?.customDetails) {
+            updateAnalysis((c) => completeAnalysis({
+              ...c,
+              customData: { ...(c.customData || {}), ...aiRes.data.customDetails },
+              tables: aiRes.data.customDetails.tables || c.tables,
+              relationships: aiRes.data.customDetails.relationships || c.relationships,
+              ragChunks: aiRes.data.customDetails.ragChunks || c.ragChunks,
+              insights: aiRes.data.customDetails.insights?.insights || c.insights,
+              agentTimes: aiRes.data.agentTimes || c.agentTimes
+            }))
+          }
+        }
+      } catch (err) {
+        console.error('AI Analysis failed:', err)
+        setAnalysisError(err.message || 'Analysis failed while connecting to backend AI layer.')
+        startedRef.current = false
+      }
+    }
+
+    runRealPipeline()
+  }, [analysis?.hasAnalysis, analysis?.status, isPaused, isCustom, retryCount, updateAnalysis])
+
+  // Empty State if no database uploaded (placed AFTER all hooks!)
   if (!analysis || !analysis.hasAnalysis) {
     return (
       <div className="pt-32 pb-20 px-4 min-h-[85vh] flex items-center justify-center">
@@ -41,167 +299,6 @@ export default function Processing() {
       </div>
     )
   }
-
-  const activeAgent = analysis.activeAgent || 0
-  const completedAgents = analysis.completedAgents || []
-  const progress = analysis.progress || 0
-
-  const agentIcons = [Brain, GitBranch, Gauge, Eye, Database, Zap, BarChart3]
-
-  const updateAnalysis = (updater) => {
-    setAnalysis((current) => {
-      const next = updater(current)
-      saveAnalysis(next)
-      return next
-    })
-  }
-
-  const resetAnalysis = () => {
-    clearAnalysis()
-    const fresh = loadAnalysis()
-    setAnalysis(fresh)
-  }
-
-  // Smooth Progress Timer
-  useEffect(() => {
-    if (!analysis.hasAnalysis || analysis.status !== 'processing' || isPaused) return undefined
-
-    const interval = setInterval(() => {
-      updateAnalysis((current) => {
-        if (!current.hasAnalysis || current.status !== 'processing') return current
-        
-        // Calculate the maximum progress allowed for the current active agent (e.g., if agent 2 of 7 is running, max is ~42%)
-        // We leave a 1% buffer so it doesn't overlap the next stage perfectly
-        const maxAllowedProgress = ((current.activeAgent + 0.95) / AGENT_PIPELINE_STEPS.length) * 100;
-        
-        // Increment slowly by 1-3% every 800ms, but never exceed maxAllowedProgress
-        const nextProgress = Math.min(maxAllowedProgress, current.progress + Math.random() * 2 + 1);
-        
-        return {
-          ...current,
-          progress: nextProgress,
-          updatedAt: new Date().toISOString()
-        }
-      })
-    }, 800)
-
-    return () => clearInterval(interval)
-  }, [analysis.hasAnalysis, analysis.status, isPaused])
-
-  // Live Clock for currently running agent
-  useEffect(() => {
-    if (!analysis.hasAnalysis || analysis.status !== 'processing' || isPaused) return undefined
-    
-    const liveTimer = setInterval(() => {
-      setLiveTime(prev => prev + 0.1);
-    }, 100);
-    
-    return () => clearInterval(liveTimer);
-  }, [analysis.hasAnalysis, analysis.status, isPaused, activeAgent]);
-
-  // Reset live time and auto-scroll when active agent changes
-  useEffect(() => {
-    setLiveTime(0);
-    if (agentRefs.current[activeAgent]) {
-      // Small timeout to allow render to settle
-      setTimeout(() => {
-        agentRefs.current[activeAgent]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 100);
-    }
-  }, [activeAgent]);
-
-  // Step-by-Step Agent Progression UI (visual fake progress while waiting)
-  useEffect(() => {
-    if (!analysis.hasAnalysis || analysis.status !== 'processing' || isPaused) return undefined
-
-    if (activeAgent < AGENT_PIPELINE_STEPS.length) {
-      // Cinematic pacing for the hackathon demo: 1.5s to 3.5s per agent
-      const delays = [1500, 2200, 1800, 3100, 2500, 2800, 1900];
-      const currentDelay = delays[activeAgent] || 2000;
-
-      const timer = setTimeout(() => {
-        updateAnalysis((current) => {
-          if (!current.hasAnalysis || current.status !== 'processing') return current
-          
-          // Don't auto-complete the last agent until the API call finishes (only for custom data)
-          const isCustom = ['Custom CSV', 'Custom Database', 'SQL Dump'].includes(current.datasetKey);
-          if (isCustom && current.activeAgent === AGENT_PIPELINE_STEPS.length - 1 && !current.customData) {
-              return current;
-          }
-
-          const nextActiveAgent = current.activeAgent + 1
-          const nextCompleted = [...new Set([...current.completedAgents, current.activeAgent])]
-          const targetProgress = Math.round((nextActiveAgent / AGENT_PIPELINE_STEPS.length) * 100)
-
-          // If we just finished the last agent, mark it completed
-          if (nextActiveAgent >= AGENT_PIPELINE_STEPS.length) {
-            return {
-              ...current,
-              activeAgent: nextActiveAgent,
-              completedAgents: nextCompleted,
-              progress: 100,
-              status: 'completed',
-              updatedAt: new Date().toISOString()
-            }
-          }
-
-          return {
-            ...current,
-            activeAgent: nextActiveAgent,
-            completedAgents: nextCompleted,
-            progress: Math.max(current.progress, targetProgress),
-            updatedAt: new Date().toISOString()
-          }
-        })
-      }, currentDelay)
-      return () => clearTimeout(timer)
-    }
-    return undefined
-  }, [analysis.hasAnalysis, analysis.status, activeAgent, isPaused])
-
-  // Actual API Call to LangGraph (Runs in background while UI simulates)
-  useEffect(() => {
-    if (analysis.status === 'processing' && !isPaused && analysis.datasetKey) {
-      const runAnalysis = async () => {
-        // Skip backend analysis if it's a static demo dataset
-        if (analysis.datasetKey !== 'Custom CSV' && analysis.datasetKey !== 'Custom Database' && analysis.datasetKey !== 'SQL Dump') {
-          return;
-        }
-
-        try {
-          const aiRes = await apiPost('/api/analyze', { 
-            dbType: 'sqlite', 
-            filename: '../backend/dbsense.db', 
-            host: 'localhost', 
-            dbName: 'dbsense.db', 
-            username: '', 
-            password: '',
-            dynamicKpis: analysis.customData?.dynamicKpis || []
-          });
-          
-          if (aiRes.data?.success && aiRes.data?.customDetails) {
-            updateAnalysis((current) => {
-              return {
-                ...current,
-                customData: aiRes.data.customDetails,
-                metrics: {
-                  ...current.metrics,
-                  tables: aiRes.data.customDetails.tablesCount || current.metrics.tables,
-                  relationships: aiRes.data.customDetails.relationshipsCount || current.metrics.relationships,
-                  quality: aiRes.data.customDetails.qualityScore || current.metrics.quality,
-                  anomalies: aiRes.data.customDetails.anomaliesCount || current.metrics.anomalies
-                }
-              }
-            })
-          }
-        } catch (err) {
-          console.error("AI Analysis failed. Silently ignoring to let demo animation complete:", err);
-        }
-      }
-      
-      runAnalysis()
-    }
-  }, [analysis.status, analysis.datasetKey, isPaused])
 
   const containerVariants = {
     hidden: { opacity: 0 },
@@ -233,16 +330,13 @@ export default function Processing() {
                 Analyzing: {analysis.dataset || 'Database Schema'}
               </h1>
               <p className="text-gray-400">
-                Executing 7 autonomous agents across {analysis.metrics.tables || 12} tables and {analysis.metrics.relationships || 42} relationships.
+                Executing 7 autonomous agents across {analysis.metrics.tables || 0} tables and {analysis.metrics.relationships || 0} relationships.
               </p>
             </div>
 
             <div className="flex items-center justify-center gap-3">
-              {analysis.status === 'processing' && (
-                <button
-                  onClick={() => setIsPaused(!isPaused)}
-                  className="button-secondary text-sm"
-                >
+              {analysis.status === 'processing' && !isCustom && (
+                <button onClick={() => setIsPaused(!isPaused)} className="button-secondary text-sm">
                   {isPaused ? <Play className="w-4 h-4 text-green-400" /> : <Pause className="w-4 h-4 text-yellow-400" />}
                   {isPaused ? 'Resume' : 'Pause'}
                 </button>
@@ -256,8 +350,30 @@ export default function Processing() {
           </div>
         </motion.div>
 
+        {analysisError && (
+          <div className="mb-8 p-5 rounded-2xl bg-red-500/10 border border-red-500/40 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm font-bold text-red-300">Pipeline Execution Error</p>
+                <p className="text-xs text-red-200/80 mt-0.5">{analysisError}</p>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                startedRef.current = false
+                setAnalysisError(null)
+                setRetryCount((c) => c + 1)
+              }}
+              className="px-4 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-200 border border-red-500/40 rounded-xl text-xs font-bold shrink-0"
+            >
+              Retry Analysis
+            </button>
+          </div>
+        )}
+
         {/* Overall Progress Bar */}
-        <motion.div 
+        <motion.div
           variants={itemVariants}
           className="glass-dark p-6 rounded-2xl border border-white/10 mb-8 sticky top-[100px] z-40 backdrop-blur-xl shadow-2xl"
         >
@@ -338,10 +454,9 @@ export default function Processing() {
                         {isCompleted && analysis.agentTimes && (
                           <span className="badge text-gray-300 border border-white/10 bg-dark-700/50">
                             {(() => {
-                              const keys = ['master', 'schema', 'relationship', 'quality', 'rag', 'reasoning', 'visualization'];
-                              const key = keys[agentStep.id];
-                              const time = analysis.agentTimes[key];
-                              return time ? `${time}s` : '0.1s';
+                              const keys = ['master', 'schema', 'relationship', 'quality', 'rag', 'reasoning', 'visualization']
+                              const time = analysis.agentTimes[keys[agentStep.id]]
+                              return time !== undefined ? `${time}s` : 'done'
                             })()}
                           </span>
                         )}
@@ -404,23 +519,17 @@ export default function Processing() {
               animate={{ opacity: 1, y: 0 }}
               className="flex flex-wrap gap-4 justify-center mt-10"
             >
-              <button
-                onClick={() => navigate('/dashboard')}
-                className="button-primary text-lg hover:shadow-glow"
-              >
-                Explore Dashboard <ArrowRight className="w-5 h-5" />
+              <button onClick={() => navigate('/dataset-info')} className="button-primary text-lg hover:shadow-glow">
+                Dataset Info (EDA) <ArrowRight className="w-5 h-5" />
               </button>
-              <button
-                onClick={() => navigate('/insights')}
-                className="button-secondary text-lg"
-              >
-                View AI Insights
+              <button onClick={() => navigate('/model-lab')} className="button-secondary text-lg">
+                ML Benchmark Lab
               </button>
-              <button
-                onClick={() => navigate('/rag-knowledge')}
-                className="button-secondary text-lg"
-              >
-                Ask RAG Assistant
+              <button onClick={() => navigate('/dashboard')} className="button-secondary text-lg">
+                Explore Dashboard
+              </button>
+              <button onClick={() => navigate('/rag-knowledge')} className="button-secondary text-lg">
+                Ask Data Assistant
               </button>
             </motion.div>
           )}

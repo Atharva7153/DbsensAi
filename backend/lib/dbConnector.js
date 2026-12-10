@@ -147,22 +147,7 @@ export async function executeDynamicQuery(config, sql) {
     try {
       await mongoClient.connect()
       const mdb = mongoClient.db(dbName)
-      
-      // Basic SQL to Mongo translation
-      // Expects: SELECT * FROM collection_name LIMIT 100
-      let collectionName = ''
-      let limit = 100
-      
-      const fromMatch = sql.match(/FROM\s+([a-zA-Z0-9_]+)/i)
-      if (fromMatch) collectionName = fromMatch[1]
-      
-      const limitMatch = sql.match(/LIMIT\s+(\d+)/i)
-      if (limitMatch) limit = parseInt(limitMatch[1], 10)
-      
-      if (collectionName) {
-         return await mdb.collection(collectionName).find().limit(limit).toArray()
-      }
-      return []
+      return await executeMongoSqlQuery(mdb, sql)
     } finally {
       await mongoClient.close()
     }
@@ -483,4 +468,136 @@ async function extractMongoSchema(client, dbName) {
     })
   }
   return tables
+}
+
+function parseSqlLiteral(raw) {
+  const s = String(raw || '').trim()
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    return s.slice(1, -1)
+  }
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s)
+  if (/^true$/i.test(s)) return true
+  if (/^false$/i.test(s)) return false
+  if (/^null$/i.test(s)) return null
+  return s
+}
+
+function buildMongoMatch(whereClause) {
+  if (!whereClause) return {}
+  const parts = whereClause.split(/\s+AND\s+/i)
+  const filter = {}
+
+  for (const rawCond of parts) {
+    const cond = rawCond.trim()
+    const likeMatch = cond.match(/^"?([a-zA-Z0-9_.]+)"?\s+(?:I?LIKE)\s+['"](.+?)['"]$/i)
+    if (likeMatch) {
+      const field = likeMatch[1]
+      const pattern = likeMatch[2].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.')
+      filter[field] = { $regex: `^${pattern}$`, $options: 'i' }
+      continue
+    }
+
+    const opMatch = cond.match(/^"?([a-zA-Z0-9_.]+)"?\s*(=|!=|<>|>=|<=|>|<)\s*(.+)$/)
+    if (opMatch) {
+      const field = opMatch[1]
+      const op = opMatch[2]
+      const val = parseSqlLiteral(opMatch[3])
+      if (op === '=') filter[field] = val
+      else if (op === '!=' || op === '<>') filter[field] = { $ne: val }
+      else if (op === '>') filter[field] = { $gt: val }
+      else if (op === '>=') filter[field] = { $gte: val }
+      else if (op === '<') filter[field] = { $lt: val }
+      else if (op === '<=') filter[field] = { $lte: val }
+    }
+  }
+  return filter
+}
+
+export async function executeMongoSqlQuery(mdb, sql) {
+  const fromMatch = sql.match(/\bFROM\s+["`]?([a-zA-Z0-9_]+)["`]?/i)
+  if (!fromMatch) return []
+  const collectionName = fromMatch[1]
+
+  const selectMatch = sql.match(/\bSELECT\s+([\s\S]+?)\s+FROM\b/i)
+  const selectExpr = selectMatch ? selectMatch[1].trim() : '*'
+
+  const whereMatch = sql.match(/\bWHERE\s+([\s\S]+?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)/i)
+  const groupMatch = sql.match(/\bGROUP\s+BY\s+([\s\S]+?)(?:\bORDER\s+BY\b|\bLIMIT\b|$)/i)
+  const orderMatch = sql.match(/\bORDER\s+BY\s+([\s\S]+?)(?:\bLIMIT\b|$)/i)
+  const limitMatch = sql.match(/\bLIMIT\s+(\d+)/i)
+
+  const matchFilter = buildMongoMatch(whereMatch ? whereMatch[1].trim() : '')
+  const limit = limitMatch ? Math.min(parseInt(limitMatch[1], 10), 500) : 100
+
+  let sortSpec = null
+  if (orderMatch) {
+    sortSpec = {}
+    orderMatch[1].split(',').forEach(part => {
+      const tokens = part.trim().split(/\s+/)
+      const col = tokens[0].replace(/["`]/g, '')
+      const dir = tokens[1] && tokens[1].toUpperCase() === 'DESC' ? -1 : 1
+      if (col) sortSpec[col] = dir
+    })
+  }
+
+  const hasAgg = /\b(COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(selectExpr)
+  if (groupMatch || hasAgg) {
+    const pipeline = []
+    if (Object.keys(matchFilter).length > 0) pipeline.push({ $match: matchFilter })
+
+    const groupCols = groupMatch
+      ? groupMatch[1].split(',').map(c => c.trim().replace(/["`]/g, '')).filter(Boolean)
+      : []
+
+    const groupId = groupCols.length === 0
+      ? null
+      : groupCols.length === 1
+        ? `$${groupCols[0]}`
+        : Object.fromEntries(groupCols.map(c => [c, `$${c}`]))
+
+    const groupStage = { _id: groupId }
+    const selectItems = selectExpr.split(',').map(s => s.trim())
+    selectItems.forEach((item, idx) => {
+      const aggMatch = item.match(/^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*([^)]+)\s*\)(?:\s+AS\s+["`]?([a-zA-Z0-9_]+)["`]?)?$/i)
+      if (!aggMatch) return
+      const fn = aggMatch[1].toUpperCase()
+      const arg = aggMatch[2].trim().replace(/["`]/g, '')
+      const alias = aggMatch[3] || `${fn.toLowerCase()}_${idx}`
+      if (fn === 'COUNT') groupStage[alias] = { $sum: 1 }
+      else if (fn === 'SUM') groupStage[alias] = { $sum: `$${arg}` }
+      else if (fn === 'AVG') groupStage[alias] = { $avg: `$${arg}` }
+      else if (fn === 'MIN') groupStage[alias] = { $min: `$${arg}` }
+      else if (fn === 'MAX') groupStage[alias] = { $max: `$${arg}` }
+    })
+
+    pipeline.push({ $group: groupStage })
+    if (sortSpec) pipeline.push({ $sort: sortSpec })
+    pipeline.push({ $limit: limit })
+
+    const rows = await mdb.collection(collectionName).aggregate(pipeline).toArray()
+    return rows.map(r => {
+      if (groupCols.length === 1) {
+        const { _id, ...rest } = r
+        return { [groupCols[0]]: _id, ...rest }
+      }
+      if (groupCols.length > 1 && r._id && typeof r._id === 'object') {
+        const { _id, ...rest } = r
+        return { ..._id, ...rest }
+      }
+      const { _id, ...rest } = r
+      return rest
+    })
+  }
+
+  const projection = {}
+  if (selectExpr !== '*') {
+    selectExpr.split(',').forEach(col => {
+      const clean = col.trim().split(/\s+AS\s+/i)[0].trim().replace(/["`]/g, '')
+      if (clean) projection[clean] = 1
+    })
+  }
+
+  let cursor = mdb.collection(collectionName).find(matchFilter, Object.keys(projection).length > 0 ? { projection } : {})
+  if (sortSpec) cursor = cursor.sort(sortSpec)
+  return await cursor.limit(limit).toArray()
 }

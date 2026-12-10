@@ -13,6 +13,8 @@ import DataExplorer from './pages/DataExplorer'
 import Insights from './pages/Insights'
 import RAGKnowledge from './pages/RAGKnowledge'
 import Clustering from './pages/Clustering'
+import DatasetInfo from './pages/DatasetInfo'
+import ModelLab from './pages/ModelLab'
 import Architecture from './pages/Architecture'
 import Team from './pages/Team'
 import { AnimatePresence } from 'framer-motion'
@@ -40,6 +42,8 @@ export default function App() {
 
               {/* App Layout Routes (Require Authentication/Database) */}
               <Route path="/business-intel" element={<AppLayout><BusinessIntel /></AppLayout>} />
+              <Route path="/dataset-info" element={<AppLayout><DatasetInfo /></AppLayout>} />
+              <Route path="/model-lab" element={<AppLayout><ModelLab /></AppLayout>} />
               <Route path="/target-analysis" element={<AppLayout><TargetAnalysis /></AppLayout>} />
               <Route path="/schema-explorer" element={<AppLayout><SchemaExplorer /></AppLayout>} />
               <Route path="/quality-metrics" element={<AppLayout><QualityMetrics /></AppLayout>} />

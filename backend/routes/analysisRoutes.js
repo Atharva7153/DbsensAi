@@ -1,8 +1,10 @@
 import express from 'express'
 import axios from 'axios'
-import { dbAll, dbRun } from '../config/database.js'
+import { dbAll, getWorkspaceDbPath } from '../config/database.js'
 import { getAiForwardHeaders, getLLMClient } from '../services/llmService.js'
 import { executeDynamicQuery } from '../lib/dbConnector.js'
+import { getWorkspaceId, resolveWorkspaceConnection } from '../lib/security.js'
+import { sanitizeAndValidateSelectSql } from '../lib/sqlSafety.js'
 
 const router = express.Router()
 
@@ -17,32 +19,54 @@ function parseCleanNumber(val) {
 
 
 
-// Analyze existing dbsense.db Endpoint (used after CSV/SQL upload)
+// Analyze existing workspace DB Endpoint (used after CSV/SQL/JSON upload)
 router.post('/api/analyze', async (req, res) => {
   try {
+    const workspaceId = getWorkspaceId(req)
+    const resolvedConfig = resolveWorkspaceConnection(workspaceId, req.body || {})
+    const dbType = resolvedConfig.dbType || 'sqlite'
+    const payload = {
+      ...resolvedConfig,
+      dbType,
+      filename: dbType.toLowerCase().includes('sqlite')
+        ? (resolvedConfig.filename && resolvedConfig.filename !== '../backend/dbsense.db'
+            ? resolvedConfig.filename
+            : getWorkspaceDbPath(workspaceId))
+        : (resolvedConfig.filename || ''),
+      workspaceId
+    }
+
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
-    const response = await axios.post(`${aiLayerUrl}/api/analyze`, req.body)
+    const response = await axios.post(`${aiLayerUrl}/api/analyze`, payload, getAiForwardHeaders(req))
     
     const pyData = response.data?.results || {}
     const pySchema = pyData.schema || {}
-    const tablesArray = Object.values(pySchema.tables || {})
-    const relationships = pyData.relationships || []
+    const tablesArray = Array.isArray(pySchema.tables)
+      ? pySchema.tables
+      : Object.values(pySchema.tables || {})
+    const relationships = Array.isArray(pyData.relationships)
+      ? pyData.relationships
+      : (pyData.relationships?.relationships || [])
+    const ragChunks = Array.isArray(pyData.rag?.chunks) ? pyData.rag.chunks : []
     
     const customDetails = {
-      name: `${req.body.filename || 'Uploaded Database'}`,
+      name: `${req.body.filename || req.body.dbName || 'Uploaded Database'}`,
+      workspaceId,
       tablesCount: pySchema.table_count || tablesArray.length,
       columnsCount: pySchema.column_count || 0,
       relationshipsCount: relationships.length,
       totalRecords: tablesArray.reduce((acc, t) => acc + (t.row_count || 0), 0),
-      qualityScore: pyData.quality?.overall_score || 92,
+      qualityScore: pyData.quality?.overall_score ?? 100,
       anomaliesCount: (pyData.quality?.anomalies || []).length,
       tables: tablesArray.map(t => ({
         ...t,
         records: t.row_count || 0,
-        columns: t.columns || []
+        columns: t.columns || [],
+        sampleRows: (t.sample_rows || t.sampleRows || []).slice(0, 50)
       })),
-      relationships: relationships,
-      ragChunks: pyData.rag?.index || [],
+      relationships,
+      ragChunks,
+      ragStats: pyData.rag?.stats || { chunks: ragChunks.length, backend: 'chromadb' },
       insights: pyData.insights || null,
       dynamicCharts: pyData.visualizations?.charts || null
     }
@@ -54,7 +78,7 @@ router.post('/api/analyze', async (req, res) => {
       agentTimes: response.data?.agent_times || {}
     })
   } catch (err) {
-    console.error('AI Analysis error:', err)
+    console.error('AI Analysis error:', err.message || err)
     return res.status(500).json({ error: err.response?.data?.detail || err.message || 'Failed to run AI analysis' })
   }
 })
@@ -65,17 +89,30 @@ router.post('/api/analyze-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache')
   res.setHeader('Connection', 'keep-alive')
-  res.flushHeaders(); // Establish the SSE connection immediately
+  res.flushHeaders();
 
   try {
+    const workspaceId = getWorkspaceId(req)
+    const resolvedConfig = resolveWorkspaceConnection(workspaceId, req.body || {})
+    const dbType = resolvedConfig.dbType || 'sqlite'
+    const payload = {
+      ...resolvedConfig,
+      dbType,
+      filename: dbType.toLowerCase().includes('sqlite')
+        ? (resolvedConfig.filename && resolvedConfig.filename !== '../backend/dbsense.db'
+            ? resolvedConfig.filename
+            : getWorkspaceDbPath(workspaceId))
+        : (resolvedConfig.filename || ''),
+      workspaceId
+    }
+
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
-    const response = await axios.post(`${aiLayerUrl}/api/analyze-stream`, req.body, {
+    const response = await axios.post(`${aiLayerUrl}/api/analyze-stream`, payload, {
       responseType: 'stream',
-      timeout: 300000, // 5 minutes timeout for the stream
+      timeout: 300000,
       ...getAiForwardHeaders(req)
     })
 
-    // Listen to the data events and write explicitly to ensure flushing
     response.data.on('data', chunk => {
       res.write(chunk);
       if (res.flush) res.flush();
@@ -89,32 +126,63 @@ router.post('/api/analyze-stream', async (req, res) => {
     });
   } catch (err) {
     console.error("AI layer stream error:", err.message)
-    res.write(`data: ${JSON.stringify({ type: 'error', error: "Failed to run AI streaming analysis" })}\n\n`)
+    res.write(`data: ${JSON.stringify({ type: 'error', error: err.response?.data?.detail || err.message || "Failed to run AI streaming analysis" })}\n\n`)
     res.end()
   }
 })
 
 
-// Groq Agentic RAG Endpoint (Text-to-SQL Pipeline)
+// Hybrid Schema-RAG + Text-to-SQL Query Endpoint
 router.post('/api/rag-query', async (req, res) => {
   try {
-    if (!process.env.GROQ_API_KEY && !req.headers?.['x-groq-api-key']) {
+    const useLocal = process.env.USE_LOCAL_LLM === 'true'
+    if (!useLocal && !process.env.GROQ_API_KEY && !req.headers?.['x-groq-api-key']) {
       throw new Error("GROQ_API_KEY is missing")
     }
     
+    const workspaceId = getWorkspaceId(req)
     const { query, chatHistory, schemaContext, dbConfig } = req.body
+    const resolvedDbConfig = dbConfig ? resolveWorkspaceConnection(workspaceId, dbConfig) : null
     
     let dialect = 'SQLite'
-    if (dbConfig && dbConfig.dbType) {
-      if (dbConfig.dbType.toLowerCase().includes('postgres') || dbConfig.dbType.toLowerCase().includes('pg')) dialect = 'PostgreSQL'
-      else if (dbConfig.dbType.toLowerCase().includes('mysql') || dbConfig.dbType.toLowerCase().includes('mariadb')) dialect = 'MySQL'
+    if (resolvedDbConfig && resolvedDbConfig.dbType) {
+      if (resolvedDbConfig.dbType.toLowerCase().includes('postgres') || resolvedDbConfig.dbType.toLowerCase().includes('pg')) dialect = 'PostgreSQL'
+      else if (resolvedDbConfig.dbType.toLowerCase().includes('mysql') || resolvedDbConfig.dbType.toLowerCase().includes('mariadb')) dialect = 'MySQL'
+      else if (resolvedDbConfig.dbType.toLowerCase().includes('mongo')) dialect = 'MongoDB'
+    }
+
+    // Step 0: Retrieve relevant schema/quality chunks from ChromaDB (AI Layer)
+    const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
+    let retrievedChunks = []
+    let retrievalLatencyMs = null
+    let totalIndexedChunks = null
+    let retrievalSource = 'request-context'
+
+    try {
+      const ragRes = await axios.post(
+        `${aiLayerUrl}/api/rag-retrieve`,
+        { query: query || 'database schema', workspaceId, top_k: 6 },
+        { timeout: 8000, ...getAiForwardHeaders(req) }
+      )
+      if (Array.isArray(ragRes.data?.chunks) && ragRes.data.chunks.length > 0) {
+        retrievedChunks = ragRes.data.chunks
+        retrievalLatencyMs = ragRes.data.latency_ms ?? null
+        totalIndexedChunks = ragRes.data.total_chunks ?? retrievedChunks.length
+        retrievalSource = 'chromadb'
+      }
+    } catch (ragErr) {
+      console.warn('ChromaDB retrieval unavailable, falling back to request schemaContext:', ragErr.message)
+    }
+
+    if (retrievedChunks.length === 0 && schemaContext?.tables?.length > 0) {
+      retrievedChunks = schemaContext.tables.slice(0, 8)
     }
 
     let schemaStr = "No schema provided."
-    if (schemaContext && schemaContext.tables && schemaContext.tables.length > 0) {
-      // Extract SCHEMA chunks to provide table context, limited to top 10 chunks to avoid TPM limits
-      const schemaChunks = schemaContext.tables.filter(t => t.category === 'SCHEMA' || !t.category).slice(0, 10)
-      schemaStr = schemaChunks.map(t => `${t.title || 'Table'}: ${t.content || ''}`).join('\n\n')
+    if (retrievedChunks.length > 0) {
+      schemaStr = retrievedChunks
+        .map(t => `${t.title || 'Chunk'}: ${t.content || ''}`)
+        .join('\n\n')
     }
 
     // Step 1: SQL Generation Agent (with Self-Correction Loop)
@@ -132,98 +200,80 @@ router.post('/api/rag-query', async (req, res) => {
     let currentSqlPrompt = `You are a ${dialect} database expert. Given the following database schema:
 ${schemaStr}
 
-Write a valid ${dialect} query to answer the user's question. 
+Write a valid read-only ${dialect === 'MongoDB' ? 'SQL SELECT (which will be translated to MongoDB)' : dialect} query to answer the user's question. 
 Rules:
-- Return ONLY the raw SQL query string.
-- If the user's input is a general greeting (like "hi", "hello") or a question that absolutely does NOT require querying the database, return EXACTLY the string "NO_SQL".
-- Do NOT wrap it in markdown code blocks (\`\`\`sql ... \`\`\`).
+- Return ONLY the raw SQL query string (SELECT or WITH ... SELECT).
+- If the user's input is a general greeting (like "hi", "hello") or a question that does NOT require querying the database, return EXACTLY the string "NO_SQL".
+- Do NOT wrap it in markdown code blocks.
 - Do NOT provide any explanations.
 - Ensure the table and column names exactly match the schema.
-- IMPORTANT: Always use \`LIKE '%keyword%'\` (or ILIKE if PostgreSQL) instead of strict equality (\`=\`) for text/string comparisons to handle case insensitivity and partial matches.
+- Always use LIKE '%keyword%' (or ILIKE if PostgreSQL) instead of strict equality for text comparisons.
 
 Recent Chat History for Context:
 ${chatContextStr}
 
 User Question: ${query}`;
 
+    const llmClient = getLLMClient(req)
+
     while (retries <= maxRetries) {
       try {
-        const sqlCompletion = await getLLMClient(req).chat.completions.create({
+        const sqlCompletion = await llmClient.chat.completions.create({
           messages: [{ role: 'user', content: currentSqlPrompt }],
           model: "llama-3.3-70b-versatile",
           temperature: 0.1,
           max_tokens: 500
         });
-        sqlQuery = sqlCompletion.choices[0]?.message?.content?.trim() || "";
-        // Strip markdown backticks
-        sqlQuery = sqlQuery.replace(/```sql/gi, '').replace(/```/g, '').trim();
-        
-        if (sqlQuery === "NO_SQL" || sqlQuery.includes("NO_SQL")) {
+        const rawSql = sqlCompletion.choices[0]?.message?.content?.trim() || "";
+        const check = sanitizeAndValidateSelectSql(rawSql, 200)
+
+        if (check.noSql) {
           executionError = "No database query required.";
-          break; // Skip SQL execution for greetings
+          sqlQuery = "";
+          break;
         }
 
-        // Extract from SELECT onwards in case the LLM included conversational text
-        const selectIdx = sqlQuery.toUpperCase().indexOf('SELECT');
-        if (selectIdx !== -1) {
-          sqlQuery = sqlQuery.substring(selectIdx).trim();
-        }
-
-        // Step 2: Autonomous Execution
-        executionError = null;
-        
-        // Strictly reject any destructive statements
-        const destructiveKeywords = ['insert', 'update', 'delete', 'drop', 'alter', 'truncate', 'grant', 'revoke'];
-        const isDestructive = destructiveKeywords.some(keyword => new RegExp(`\\b${keyword}\\b`, 'i').test(sqlQuery));
-
-        if (isDestructive) {
-          executionError = "Query contains destructive or unauthorized operations and was blocked.";
-        } else if (sqlQuery && sqlQuery.toLowerCase().startsWith('select')) {
-          try {
-            if (dbConfig && dbConfig.dbType) {
-              dbResult = await executeDynamicQuery(dbConfig, sqlQuery);
-            } else {
-              dbResult = await dbAll(sqlQuery);
-            }
-            break; // Success! Exit the retry loop.
-          } catch (e) {
-             executionError = e.message;
-          }
+        if (!check.valid) {
+          sqlQuery = rawSql;
+          executionError = check.error;
         } else {
-             executionError = "Query was not a SELECT statement or was empty.";
+          sqlQuery = check.sql;
+          executionError = null;
+          try {
+            if (resolvedDbConfig && resolvedDbConfig.dbType) {
+              dbResult = await executeDynamicQuery(resolvedDbConfig, sqlQuery);
+            } else {
+              dbResult = await dbAll(sqlQuery, [], workspaceId);
+            }
+            break;
+          } catch (e) {
+            executionError = e.message;
+          }
         }
 
-        // If execution failed, prepare prompt for the next retry
         retries++;
         if (retries <= maxRetries) {
-           currentSqlPrompt = `You are a ${dialect} database expert. Given the following database schema:
+          currentSqlPrompt = `You are a ${dialect} database expert. Given the following database schema:
 ${schemaStr}
 
 You previously generated this query:
 ${sqlQuery}
 
-However, it resulted in this error when executed in ${dialect}:
+However, it resulted in this error:
 ${executionError}
 
-Please fix the SQL query and write a valid ${dialect} query to answer the user's question. 
-Rules:
-- Return ONLY the raw SQL query string.
-- If the user's input is a general greeting (like "hi", "hello") or a question that absolutely does NOT require querying the database, return EXACTLY the string "NO_SQL".
-- Do NOT wrap it in markdown code blocks (\`\`\`sql ... \`\`\`).
-- Do NOT provide any explanations.
-- Ensure the table and column names exactly match the schema.
-- IMPORTANT: Always use \`LIKE '%keyword%'\` (or ILIKE if PostgreSQL) instead of strict equality (\`=\`) for text/string comparisons to handle case insensitivity and partial matches.
+Fix the SQL query and return ONLY a valid read-only SELECT (or WITH ... SELECT) query, or NO_SQL if no query is needed.
 
-Recent Chat History for Context:
+Recent Chat History:
 ${chatContextStr}
 
 User Question: ${query}`;
         }
       } catch (e) {
-        console.warn(`Agentic RAG SQL Generation failed on attempt ${retries + 1}:`, e.message || e);
+        console.warn(`SQL Generation failed on attempt ${retries + 1}:`, e.message || e);
         if (e.status === 429 || (e.message && e.message.includes('429'))) {
-           executionError = "Groq API Rate Limit Exceeded (429) during SQL generation.";
-           break; // Stop retrying on rate limit to prevent spam
+          executionError = "Groq API Rate Limit Exceeded (429) during SQL generation.";
+          break;
         }
         retries++;
       }
@@ -234,20 +284,16 @@ User Question: ${query}`;
 Use the provided Context to accurately answer the user's questions about their data.
 Be concise, professional, and do not hallucinate.
 
-Context:
-Schema:
+Context (${retrievalSource}):
 ${schemaStr}
 
-${sqlQuery ? `Attempted SQL Query: ${sqlQuery}` : ''}
+${sqlQuery ? `Executed SQL Query: ${sqlQuery}` : ''}
 ${dbResult ? `Query Execution Results (JSON): ${JSON.stringify(dbResult).slice(0, 2500)}` : ''}
-${executionError ? `Query Error: ${executionError}` : ''}
+${executionError ? `Query Note: ${executionError}` : ''}
 
-If the query results are provided, formulate a natural language answer based on them. If there was an error, try to answer based on the schema or acknowledge the limitation.`
+If query results are provided, formulate an accurate natural language answer based strictly on them.`
 
-    const messages = [
-      { role: 'system', content: sysPrompt }
-    ]
-
+    const messages = [{ role: 'system', content: sysPrompt }]
     if (Array.isArray(chatHistory)) {
       chatHistory.forEach(msg => {
         if (msg.role === 'user' || msg.role === 'assistant') {
@@ -255,13 +301,12 @@ If the query results are provided, formulate a natural language answer based on 
         }
       })
     }
-
     messages.push({ role: 'user', content: query || "Hello" })
 
     let answer = "No response generated.";
     try {
-      const chatCompletion = await getLLMClient(req).chat.completions.create({
-        messages: messages,
+      const chatCompletion = await llmClient.chat.completions.create({
+        messages,
         model: "llama-3.3-70b-versatile",
         temperature: 0.2,
         max_tokens: 1200
@@ -270,29 +315,38 @@ If the query results are provided, formulate a natural language answer based on 
     } catch (e) {
       console.error("Synthesis Agent Error:", e.message || e);
       if (e.status === 429 || (e.message && e.message.includes('429'))) {
-        answer = "I apologize, but we have temporarily hit the Groq API rate limit (429 Too Many Requests) across all fallback models. Please wait a few moments for the token quota to reset, or provide a Groq key from another account.";
+        answer = "API rate limit reached (429). Please wait a moment and try again.";
       } else {
-        answer = "I apologize, but I encountered an error while synthesizing the response. Please try again.";
+        answer = "Encountered an error while synthesizing the response.";
       }
     }
 
     return res.json({
       success: true,
-      answer: answer,
-      confidence: dbResult ? 99 : 85,
-      provider: "Agentic RAG (SQL Engine)",
-      retrievedChunks: schemaContext?.tables?.slice(0, 3) || []
+      answer,
+      sqlQuery: sqlQuery || null,
+      confidence: dbResult ? 98 : 88,
+      provider: `${llmClient.provider} (${llmClient.modelName})`,
+      model: llmClient.modelName,
+      contextSource: retrievalSource,
+      retrievalLatencyMs,
+      totalChunks: totalIndexedChunks,
+      retrievedChunks: retrievedChunks.slice(0, 5)
     })
 
   } catch (err) {
-    console.error('RAG query error:', err)
-    // Fallback to AI layer if local Groq fails (e.g. no key)
+    console.error('RAG query error:', err.message || err)
     try {
       const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
-      const response = await axios.post(`${aiLayerUrl}/api/rag-query`, req.body, getAiForwardHeaders(req))
+      const workspaceId = getWorkspaceId(req)
+      const response = await axios.post(
+        `${aiLayerUrl}/api/rag-query`,
+        { ...req.body, workspaceId },
+        getAiForwardHeaders(req)
+      )
       return res.json(response.data)
     } catch (aiErr) {
-      return res.status(500).json({ error: err.message || 'Failed to process RAG query with Groq and AI Layer' })
+      return res.status(500).json({ error: aiErr.response?.data?.detail || err.message || 'Failed to process data query' })
     }
   }
 })
@@ -311,20 +365,52 @@ router.post('/api/chat', async (req, res) => {
 })
 
 
-// Machine Learning Endpoints
+// EDA Profile Endpoints (Dataset Info Page)
+router.post('/api/eda/:action', async (req, res) => {
+  try {
+    const { action } = req.params
+    const workspaceId = getWorkspaceId(req)
+    const body = req.body || {}
+    const resolvedDb = body.db_config
+      ? resolveWorkspaceConnection(workspaceId, body.db_config)
+      : { dbType: 'sqlite', filename: getWorkspaceDbPath(workspaceId) }
+
+    const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
+    const response = await axios.post(
+      `${aiLayerUrl}/api/eda/${action}`,
+      { ...body, workspace_id: workspaceId, db_config: resolvedDb },
+      { timeout: 60000, ...getAiForwardHeaders(req) }
+    )
+    return res.json(response.data)
+  } catch (error) {
+    const detail = error.response?.data?.detail || error.message || 'Failed to run EDA request'
+    console.error(`EDA Error (${req.params.action}):`, detail)
+    res.status(error.response?.status || 500).json({ error: detail })
+  }
+})
+
+
+// Machine Learning Endpoints (Clustering + Supervised Benchmark Lab)
 router.post('/api/ml/:action', async (req, res) => {
   try {
     const { action } = req.params
+    const workspaceId = getWorkspaceId(req)
+    const body = req.body || {}
+    const resolvedDb = body.db_config
+      ? resolveWorkspaceConnection(workspaceId, body.db_config)
+      : { dbType: 'sqlite', filename: getWorkspaceDbPath(workspaceId) }
+
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
-    const response = await axios.post(`${aiLayerUrl}/api/ml/${action}`, req.body, { 
-      timeout: 60000,
-      ...getAiForwardHeaders(req)
-    })
+    const response = await axios.post(
+      `${aiLayerUrl}/api/ml/${action}`,
+      { ...body, workspace_id: workspaceId, db_config: resolvedDb },
+      { timeout: 120000, ...getAiForwardHeaders(req) }
+    )
     return res.json(response.data)
   } catch (error) {
     const detail = error.response?.data?.detail || error.message || 'Failed to process ML request with AI Layer'
     console.error(`ML Layer Error (${req.params.action}):`, detail, error.code, error.cause)
-    res.status(500).json({ error: detail })
+    res.status(error.response?.status || 500).json({ error: detail })
   }
 })
 
@@ -371,8 +457,8 @@ router.post('/api/generate-chart', async (req, res) => {
       aggregation: aggregation && aggregation !== 'auto' ? aggregation : 'sum'
     }
 
-    // If natural language prompt is given and Groq key exists, use Groq to infer chart config
-    if (prompt && process.env.GROQ_API_KEY) {
+    // If natural language prompt is given and LLM key/local LLM exists, use LLM to infer chart config
+    if (prompt && (process.env.GROQ_API_KEY || process.env.USE_LOCAL_LLM === 'true')) {
       const filteredKeys = Object.keys(cleanData[0] || {}).filter(c => !/(^id$|_id$)/i.test(c))
       const columnsInfo = colNames.length > 0 ? colNames.join(', ') : filteredKeys.join(', ')
       const sample = isSynthetic ? '(schema-only upload, no INSERT INTO rows in SQL dump)' : JSON.stringify(cleanData.slice(0, 3))
@@ -401,7 +487,7 @@ router.post('/api/generate-chart', async (req, res) => {
       try {
         const chatCompletion = await getLLMClient(req).chat.completions.create({
           messages: [{ role: 'user', content: systemPrompt }],
-          model: 'openai/gpt-oss-20b',
+          model: 'llama-3.3-70b-versatile',
           temperature: 0.1,
           response_format: { type: "json_object" }
         })
@@ -594,27 +680,6 @@ router.post('/api/generate-chart', async (req, res) => {
     return res.status(500).json({ error: 'Failed to generate custom chart' })
   }
 })
-
-
-// Analyze Database Endpoint
-router.post('/analyze', (req, res) => {
-  setTimeout(() => {
-    res.json({
-      success: true,
-      jobId: 'job-' + Date.now(),
-      status: 'processing',
-      message: 'Database analysis started',
-      estimatedTime: '2-5 minutes',
-      data: {
-        tablesFound: 12,
-        relationships: 42,
-        columns: 156,
-        estimatedSize: '42.5 GB'
-      }
-    })
-  }, 300)
-})
-
 
 
 export default router;

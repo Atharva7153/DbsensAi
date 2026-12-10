@@ -1,23 +1,60 @@
-node_modules/
-dist/
+# ==========================================
+# Secrets & Environment Variables (NEVER commit)
+# ==========================================
 .env
-.env.local
-.DS_Store
+.env.*
+!.env.example
+*.pem
+*.key
+*secret*
+
+# ==========================================
+# Dependencies & Virtual Environments
+# ==========================================
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+venv/
+**/venv/
+env/
+
+# ==========================================
+# Build & Cache Artifacts
+# ==========================================
+dist/
+build/
+.cache/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# ==========================================
+# Runtime Databases, Vector Stores & Uploads
+# ==========================================
+*.db
+*.sqlite
+*.sqlite3
+backend/workspaces/
+ai-layer/chroma_db/
+chroma_db/
+persist/
+uploads/
+
+# ==========================================
+# Logs, Docs & OS / IDE Files
+# ==========================================
+docs/
 *.log
 npm-debug.log*
 yarn-debug.log*
-yarn-error.log*
 pnpm-debug.log*
-.cache/
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
 *.swp
 *.swo
-__pycache__/
-*.pyc
-.pytest_cache/
-venv/
-.venv
-*.db
-.env*
-!.env.example

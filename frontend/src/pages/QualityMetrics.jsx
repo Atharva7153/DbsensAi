@@ -151,6 +151,16 @@ export default function QualityMetrics() {
     }, 1000)
   }
 
+  // Compute real quality score from backend metrics or scanned sample profiles
+  const computedQualityScore = useMemo(() => {
+    if (typeof analysis.metrics?.quality === 'number' && analysis.metrics.quality > 0) {
+      return Number(analysis.metrics.quality).toFixed(1)
+    }
+    if (columnProfiles.length === 0) return '100.0'
+    const avgComp = columnProfiles.reduce((s, c) => s + c.completeness, 0) / columnProfiles.length
+    return avgComp.toFixed(1)
+  }, [analysis.metrics?.quality, columnProfiles])
+
   const COLORS = ['rgb(var(--color-primary))', 'rgb(var(--color-secondary))', 'rgb(var(--color-accent))', '#f59e0b', '#10b981', '#6366f1']
 
   return (
@@ -195,10 +205,12 @@ export default function QualityMetrics() {
               </div>
               <div>
                 <p className="text-xs text-gray-400 font-semibold uppercase">Overall Quality</p>
-                <p className="text-2xl font-bold text-white">96.4%</p>
+                <p className="text-2xl font-bold text-white">{computedQualityScore}%</p>
               </div>
             </div>
-            <p className="text-[11px] text-gray-400">Pristine dataset health</p>
+            <p className="text-[11px] text-gray-400">
+              {Number(computedQualityScore) >= 95 ? 'Pristine dataset health' : Number(computedQualityScore) >= 80 ? 'Moderate quality — review flags' : 'Needs data cleaning'}
+            </p>
           </div>
 
           <div className="glass-dark p-6 rounded-2xl border border-primary/30">

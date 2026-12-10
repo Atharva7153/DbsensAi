@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Target, Activity, BarChart2, Sparkles, ChevronDown, CheckSquare, Square, BrainCircuit, Maximize2, X } from 'lucide-react'
-import { loadAnalysis, DATASETS } from '../lib/analysisState'
+import { loadAnalysis, DATASETS, isCustomDatasetKey } from '../lib/analysisState'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import Mermaid from '../components/Mermaid'
@@ -118,7 +118,7 @@ export default function TargetAnalysis() {
     }))
   }, [selectedTableName, targetCol, selectedInputs, aiFinalInsight, storageKey])
 
-  const isCustom = currentDatasetKey === 'Custom CSV' || currentDatasetKey === 'SQL Dump'
+  const isCustom = isCustomDatasetKey(currentDatasetKey)
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
   const allTables = useMemo(() => analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [], [analysis, datasetMeta])
 
@@ -163,7 +163,6 @@ export default function TargetAnalysis() {
   const toggleInput = (col) => {
     setSelectedInputs(prev => prev.includes(col) ? prev.filter(c => c !== col) : [...prev, col])
     setAiFinalInsight("")
-    setAiReasoning("")
   }
 
   const targetIsNumeric = useMemo(() => isNumericCol(targetCol, sampleRows), [targetCol, sampleRows])
@@ -217,26 +216,51 @@ export default function TargetAnalysis() {
     setLoadingInsight(true)
     setAiFinalInsight("")
     
-    // Prepare a data sample to send to the AI
+    // Prepare computed stats + sample rows for grounded AI report
     const sampleDataForPrompt = sampleRows.map(r => {
       const obj = { [targetCol]: r[targetCol] }
       selectedInputs.forEach(col => obj[col] = r[col])
       return obj
-    }).slice(0, 15) // send top 15 rows to save tokens
+    }).slice(0, 15)
+
+    const computedStats = {}
+    ;[targetCol, ...selectedInputs].forEach(col => {
+      if (isNumericCol(col, sampleRows)) {
+        const vals = sampleRows.map(r => extractNumber(r[col])).filter(n => !isNaN(n))
+        if (vals.length > 0) {
+          const sum = vals.reduce((a, b) => a + b, 0)
+          computedStats[col] = {
+            type: 'numeric',
+            count: vals.length,
+            mean: Math.round((sum / vals.length) * 100) / 100,
+            min: Math.min(...vals),
+            max: Math.max(...vals)
+          }
+        }
+      } else {
+        const vals = sampleRows.map(r => r[col]).filter(v => v != null && String(v).trim() !== '')
+        computedStats[col] = {
+          type: 'categorical',
+          count: vals.length,
+          unique: new Set(vals.map(String)).size
+        }
+      }
+    })
     
     try {
       const prompt = `Act as an expert Data Scientist. Perform a multivariate analysis on the dataset.
 Target Output Variable: ${targetCol} (${targetIsNumeric ? 'Numeric' : 'Categorical'})
 Selected Input Features: ${selectedInputs.join(', ')}
 
-Here is a sample of 15 rows of actual data for these variables:
+Computed Variable Statistics (${sampleRows.length} rows scanned):
+${JSON.stringify(computedStats, null, 2)}
+
+Sample Rows (15):
 ${JSON.stringify(sampleDataForPrompt, null, 2)}
 
-Please provide a beautifully formatted Markdown analysis. Focus on the relationship between these specific inputs and the target. DO NOT just describe the sample data, use it to infer general trends.
-
-CRITICAL INSTRUCTION: DO NOT output any reasoning trace, chain of thought, or <think> tags. Provide ONLY your final, nicely structured insights using headers, bullet points, and bold text.
-IMPORTANT VISUALS: You MUST include at least one \`mermaid\` code block diagram (e.g. flowchart or pie chart) demonstrating the interaction between the features. You should also use Markdown tables and emojis to make the report visually engaging.
-LENGTH LIMIT: You MUST keep your entire response extremely concise (under 600 words) so it does not hit token limits and get cut off mid-sentence. Get straight to the key insights.`
+Please provide a beautifully formatted Markdown analysis grounded in the statistics above. Focus on the relationship between these specific inputs and the target.
+CRITICAL INSTRUCTION: DO NOT output any reasoning trace, chain of thought, or <think> tags. Provide ONLY your final structured insights.
+IMPORTANT VISUALS: Include at least one \`mermaid\` code block diagram demonstrating feature relationships, plus a concise Markdown summary table. Keep under 600 words.`
 
       const response = await apiPost('/api/chat', { 
         messages: [{ role: 'user', content: prompt }] 

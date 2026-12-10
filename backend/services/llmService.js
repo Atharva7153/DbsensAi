@@ -1,9 +1,52 @@
 import Groq from 'groq-sdk'
 import OpenAI from 'openai'
+import { getWorkspaceId, isSafeGatewayUrl } from '../lib/security.js'
+
+const PREFERRED_GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+  'llama-3.1-8b-instant'
+]
+
+let cachedGroqModel = null
+
+async function discoverAvailableGroqModel(groqClient, excludeSet = new Set()) {
+  if (cachedGroqModel && !excludeSet.has(cachedGroqModel)) {
+    return cachedGroqModel
+  }
+  try {
+    const list = await groqClient.models.list()
+    const ids = (list?.data || []).map(m => m.id).filter(Boolean)
+    const chatIds = ids.filter(id =>
+      !/whisper|guard|orpheus|tts|embed/i.test(id) && !excludeSet.has(id)
+    )
+    for (const pref of PREFERRED_GROQ_MODELS) {
+      if (chatIds.includes(pref)) {
+        cachedGroqModel = pref
+        return pref
+      }
+    }
+    if (chatIds.length > 0) {
+      cachedGroqModel = chatIds[0]
+      return chatIds[0]
+    }
+  } catch (err) {
+    console.warn('Groq model discovery failed:', err.message)
+  }
+  return PREFERRED_GROQ_MODELS.find(m => !excludeSet.has(m)) || 'openai/gpt-oss-20b'
+}
 
 export const getAiForwardHeaders = (req) => {
-  if (req?.headers?.['x-ai-gateway-url']) {
-    return { headers: { 'x-ai-gateway-url': req.headers['x-ai-gateway-url'] } }
+  const headers = {}
+  const candidateUrl = req?.headers?.['x-ai-gateway-url']
+  if (candidateUrl && isSafeGatewayUrl(candidateUrl)) {
+    headers['x-ai-gateway-url'] = candidateUrl
+  }
+  headers['x-workspace-id'] = getWorkspaceId(req)
+  if (Object.keys(headers).length > 0) {
+    return { headers }
   }
   return {}
 }
@@ -18,100 +61,94 @@ const getGroqApiKey = (req) => {
 
 export const getLLMClient = (req) => {
   if (process.env.USE_LOCAL_LLM === 'true') {
-    let gatewayUrl = process.env.CUSTOM_AI_API_URL;
-    const userUrl = req?.headers?.['x-ai-gateway-url'];
-    if (userUrl) {
-      try {
-        const urlObj = new URL(userUrl);
-        if (urlObj.protocol === 'https:' || (urlObj.protocol === 'http:' && urlObj.hostname === 'localhost')) {
-          gatewayUrl = userUrl;
-        }
-      } catch (e) {}
+    const defaultGatewayUrl = process.env.CUSTOM_AI_API_URL || 'http://127.0.0.1:11434/v1'
+    let gatewayUrl = defaultGatewayUrl
+    let apiKey = process.env.CUSTOM_AI_API_KEY || 'ollama'
+
+    const userUrl = req?.headers?.['x-ai-gateway-url']
+    if (userUrl && isSafeGatewayUrl(userUrl)) {
+      gatewayUrl = userUrl.trim()
+      if (gatewayUrl.replace(/\/$/, '') !== defaultGatewayUrl.replace(/\/$/, '')) {
+        apiKey = 'external-gateway'
+      }
     }
 
-    const openai = new OpenAI({ baseURL: gatewayUrl, apiKey: process.env.CUSTOM_AI_API_KEY || '' });
-    
+    const openai = new OpenAI({ baseURL: gatewayUrl, apiKey })
+    const localModel = process.env.LOCAL_LLM_MODEL || 'qwen3:8b'
+
     return {
-      chat: { completions: {
+      provider: 'OLLAMA',
+      modelName: localModel,
+      chat: {
+        completions: {
           create: async (params) => {
-            const start = Date.now();
-            const newParams = { ...params, model: 'qwen3:8b' };
+            const start = Date.now()
+            const newParams = { ...params, model: localModel }
             try {
-                const result = await openai.chat.completions.create(newParams);
-                if (result?.choices?.[0]?.message?.content) {
-                    result.choices[0].message.content = result.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>\s*/g, '');
-                }
-                const latency = Date.now() - start;
-                console.log(`\n[AI PROVIDER] OLLAMA (via Gateway)\n[MODEL] qwen3:8b\n[STATUS] SUCCESS\n[LATENCY] ${latency} ms\n`);
-                return result;
-            } catch(e) {
-                const latency = Date.now() - start;
-                console.log(`\n[AI PROVIDER] OLLAMA\n[STATUS] ERROR (${e.message})\n[LATENCY] ${latency} ms\n`);
-                throw e;
+              const result = await openai.chat.completions.create(newParams)
+              if (result?.choices?.[0]?.message?.content) {
+                result.choices[0].message.content = result.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>\s*/g, '')
+              }
+              const latency = Date.now() - start
+              console.log(`\n[AI PROVIDER] OLLAMA\n[MODEL] ${localModel}\n[STATUS] SUCCESS\n[LATENCY] ${latency} ms\n`)
+              return result
+            } catch (e) {
+              const latency = Date.now() - start
+              console.log(`\n[AI PROVIDER] OLLAMA\n[STATUS] ERROR (${e.message})\n[LATENCY] ${latency} ms\n`)
+              throw e
             }
           }
-      }}
-    };
+        }
+      }
+    }
   }
-  
-  // Dynamically instantiate Groq client using latest environment key
-  const apiKey = getGroqApiKey(req);
-  const groq = new Groq({ apiKey });
+
+  const apiKey = getGroqApiKey(req)
+  const groq = new Groq({ apiKey })
 
   return {
-    chat: { completions: {
+    provider: 'GROQ',
+    modelName: process.env.GROQ_MODEL || cachedGroqModel || 'llama-3.3-70b-versatile',
+    chat: {
+      completions: {
         create: async (params) => {
-          const start = Date.now();
-          // Normalize model: upgrade legacy/low-TPM models to llama-3.3-70b-versatile
-          let targetModel = params.model || 'llama-3.3-70b-versatile';
-          if (targetModel === 'openai/gpt-oss-20b' || targetModel === 'qwen/qwen3.6-27b') {
-            targetModel = 'llama-3.3-70b-versatile';
-          }
+          const start = Date.now()
+          const tried = new Set()
+          let targetModel = process.env.GROQ_MODEL || cachedGroqModel || params.model || 'llama-3.3-70b-versatile'
 
-          // Cap max_tokens to prevent reserving entire TPM quota on Groq free tier
-          const safeParams = {
-            ...params,
-            model: targetModel,
-            max_tokens: Math.min(params.max_tokens || 1200, 1200)
-          };
+          for (let attempt = 0; attempt < 3; attempt++) {
+            tried.add(targetModel)
+            const safeParams = {
+              ...params,
+              model: targetModel,
+              max_tokens: Math.min(params.max_tokens || 1200, 1200)
+            }
 
-          try {
-              const result = await groq.chat.completions.create(safeParams);
+            try {
+              const result = await groq.chat.completions.create(safeParams)
               if (result?.choices?.[0]?.message?.content) {
-                  result.choices[0].message.content = result.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>\s*/g, '');
+                result.choices[0].message.content = result.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>\s*/g, '')
               }
-              const latency = Date.now() - start;
-              console.log(`\n[AI PROVIDER] GROQ\n[MODEL] ${safeParams.model}\n[STATUS] SUCCESS\n[LATENCY] ${latency} ms\n`);
-              return result;
-          } catch(e) {
-              const isRateLimit = e.status === 429 || (e.message && e.message.includes('429'));
-              // Automatic Model Fallback on 429 Rate Limit
-              if (isRateLimit && safeParams.model !== 'llama-3.1-8b-instant') {
-                console.warn(`\n[AI PROVIDER] GROQ Rate Limit (429) hit on ${safeParams.model}. Automatically falling back to high-throughput llama-3.1-8b-instant...\n`);
-                try {
-                  const fallbackParams = {
-                    ...safeParams,
-                    model: 'llama-3.1-8b-instant',
-                    max_tokens: Math.min(safeParams.max_tokens || 1000, 1000)
-                  };
-                  const fallbackResult = await groq.chat.completions.create(fallbackParams);
-                  if (fallbackResult?.choices?.[0]?.message?.content) {
-                    fallbackResult.choices[0].message.content = fallbackResult.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>\s*/g, '');
-                  }
-                  const latency = Date.now() - start;
-                  console.log(`\n[AI PROVIDER] GROQ (Fallback)\n[MODEL] llama-3.1-8b-instant\n[STATUS] SUCCESS\n[LATENCY] ${latency} ms\n`);
-                  return fallbackResult;
-                } catch(fallbackErr) {
-                  console.error(`\n[AI PROVIDER] GROQ Fallback (llama-3.1-8b-instant) error:`, fallbackErr.message || fallbackErr);
-                  throw fallbackErr;
-                }
+              cachedGroqModel = targetModel
+              const latency = Date.now() - start
+              console.log(`\n[AI PROVIDER] GROQ\n[MODEL] ${targetModel}\n[STATUS] SUCCESS\n[LATENCY] ${latency} ms\n`)
+              return result
+            } catch (e) {
+              const msg = e.message || ''
+              const isModelMissing = e.status === 404 || msg.includes('model_not_found') || msg.includes('404')
+              const isRateLimit = e.status === 429 || msg.includes('429')
+              if (isModelMissing || isRateLimit) {
+                if (cachedGroqModel === targetModel) cachedGroqModel = null
+                targetModel = await discoverAvailableGroqModel(groq, tried)
+                if (!tried.has(targetModel)) continue
               }
-
-              const latency = Date.now() - start;
-              console.log(`\n[AI PROVIDER] GROQ\n[MODEL] ${safeParams.model}\n[STATUS] ERROR (${e.message})\n[LATENCY] ${latency} ms\n`);
-              throw e;
+              const latency = Date.now() - start
+              console.log(`\n[AI PROVIDER] GROQ\n[MODEL] ${safeParams.model}\n[STATUS] ERROR (${msg})\n[LATENCY] ${latency} ms\n`)
+              throw e
+            }
           }
         }
-    }}
-  };
+      }
+    }
+  }
 }

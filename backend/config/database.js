@@ -1,26 +1,58 @@
 import sqlite3 from 'sqlite3'
 import path from 'path'
+import fs from 'fs'
 import { fileURLToPath } from 'url'
+import { sanitizeWorkspaceId } from '../lib/security.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const dbPath = path.join(__dirname, '../dbsense.db')
-const db = new sqlite3.Database(dbPath, (err) => {
-  if (err) console.error("Error connecting to local SQLite:", err);
-  else console.log(`✅ Connected to local Agentic RAG SQLite Database at ${dbPath}`);
-})
+const workspacesRoot = path.resolve(__dirname, '../workspaces')
+fs.mkdirSync(workspacesRoot, { recursive: true })
 
-export const dbRun = (query, params = []) => new Promise((resolve, reject) => {
-  db.run(query, params, function (err) {
-    if (err) reject(err);
-    else resolve(this);
-  });
-});
+const dbConnections = new Map()
 
-export const dbAll = (query, params = []) => new Promise((resolve, reject) => {
-  db.all(query, params, (err, rows) => {
-    if (err) reject(err);
-    else resolve(rows);
-  });
-});
+export function getWorkspaceDbPath(workspaceId = 'default') {
+  const ws = sanitizeWorkspaceId(workspaceId)
+  if (ws === 'default') {
+    return path.join(__dirname, '../dbsense.db')
+  }
+  const dir = path.join(workspacesRoot, ws)
+  fs.mkdirSync(dir, { recursive: true })
+  return path.join(dir, 'dbsense.db')
+}
+
+export function getWorkspaceDb(workspaceId = 'default') {
+  const ws = sanitizeWorkspaceId(workspaceId)
+  if (dbConnections.has(ws)) {
+    return dbConnections.get(ws)
+  }
+  const dbPath = getWorkspaceDbPath(ws)
+  const db = new sqlite3.Database(dbPath, (err) => {
+    if (err) console.error(`Error connecting to SQLite (${ws}):`, err)
+    else console.log(`✅ Connected to isolated SQLite workspace '${ws}' at ${dbPath}`)
+  })
+  dbConnections.set(ws, db)
+  return db
+}
+
+// Initialize default connection for backward compatibility
+getWorkspaceDb('default')
+
+export const dbRun = (query, params = [], workspaceId = 'default') =>
+  new Promise((resolve, reject) => {
+    const db = getWorkspaceDb(workspaceId)
+    db.run(query, params, function (err) {
+      if (err) reject(err)
+      else resolve(this)
+    })
+  })
+
+export const dbAll = (query, params = [], workspaceId = 'default') =>
+  new Promise((resolve, reject) => {
+    const db = getWorkspaceDb(workspaceId)
+    db.all(query, params, (err, rows) => {
+      if (err) reject(err)
+      else resolve(rows)
+    })
+  })

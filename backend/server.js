@@ -11,6 +11,8 @@ import viewRoutes from './routes/viewRoutes.js'
 import dbRoutes from './routes/dbRoutes.js'
 import uploadRoutes from './routes/uploadRoutes.js'
 import analysisRoutes from './routes/analysisRoutes.js'
+import authRoutes from './routes/authRoutes.js'
+import { attachAuthContext } from './lib/security.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -23,9 +25,11 @@ let PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 5001
 
 // Middleware
 app.use(cors())
-app.use(express.json())
+app.use(express.json({ limit: '15mb' }))
+app.use(attachAuthContext)
 
 // Mount API & System routes
+app.use('/', authRoutes)
 app.use('/', systemRoutes)
 app.use('/', viewRoutes)
 app.use('/', dbRoutes)
