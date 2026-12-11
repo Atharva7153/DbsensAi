@@ -277,7 +277,7 @@ export default function Clustering() {
           <div className="flex flex-col lg:flex-row gap-8 relative z-0">
             
             {/* Left: Scatter Chart Projection */}
-            <motion.div variants={itemVariants} className="glass-dark p-6 rounded-2xl border border-white/10 lg:w-2/3 flex flex-col relative">
+            <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} className="glass-dark p-6 rounded-2xl border border-white/10 lg:w-2/3 flex flex-col relative">
               <div className="flex justify-between items-start mb-6">
                 <div>
                   <h2 className="text-xl font-bold flex items-center gap-2 text-white">
@@ -294,8 +294,8 @@ export default function Clustering() {
                 </button>
               </div>
               
-              <div className="w-full h-[400px] bg-dark-900/30 rounded-xl border border-white/5 p-4 flex-1">
-                <ResponsiveContainer width="100%" height="100%">
+              <div className="w-full h-[400px] min-h-[400px] bg-dark-900/30 rounded-xl border border-white/5 p-4">
+                <ResponsiveContainer width="100%" height={368}>
                   <ScatterChart margin={{ top: 10, right: 10, bottom: 20, left: 10 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-white) / 0.05)" />
                     <XAxis type="number" dataKey="x" name="PCA Component 1" stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} />
@@ -318,7 +318,7 @@ export default function Clustering() {
             </motion.div>
 
             {/* Right: Summary Table */}
-            <motion.div variants={itemVariants} className="glass-dark p-6 rounded-2xl border border-white/10 lg:w-1/3">
+            <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} className="glass-dark p-6 rounded-2xl border border-white/10 lg:w-1/3">
                <h2 className="text-xl font-bold flex items-center gap-2 mb-6 text-white">
                  <Network className="w-5 h-5 text-secondary" /> Cluster Profiles
                </h2>

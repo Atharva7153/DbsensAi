@@ -14,27 +14,25 @@ export default function AiLanding() {
     hidden: { opacity: 0 },
     visible: {
       opacity: 1,
-      transition: { staggerChildren: 0.4, delayChildren: 0.2 }
+      transition: { staggerChildren: 0.12, delayChildren: 0.05 }
     }
   }
 
   const itemVariants = {
-    hidden: { opacity: 0, y: 30 },
+    hidden: { opacity: 0, y: 16 },
     visible: {
       opacity: 1,
       y: 0,
-      transition: { duration: 1.5, ease: 'easeOut' }
+      transition: { duration: 0.45, ease: 'easeOut' }
     }
   }
 
   const titleVariants = {
-    hidden: { opacity: 0, scale: 1.1, filter: 'blur(10px)', letterSpacing: '0.1em' },
+    hidden: { opacity: 0, scale: 1.04 },
     visible: {
       opacity: 1,
       scale: 1,
-      filter: 'blur(0px)',
-      letterSpacing: 'normal',
-      transition: { duration: 2, ease: [0.2, 0.8, 0.2, 1] }
+      transition: { duration: 0.5, ease: [0.2, 0.8, 0.2, 1] }
     }
   }
 

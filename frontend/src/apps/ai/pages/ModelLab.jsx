@@ -2,9 +2,12 @@ import React, { useState, useEffect, useMemo } from 'react'
 import { motion } from 'framer-motion'
 import {
   Cpu, Play, Sparkles, Sliders, CheckCircle2, Trophy, Download,
-  Code2, AlertCircle, RefreshCw, Wand2, Layers
+  Code2, AlertCircle, RefreshCw, Wand2, Layers, BarChart3, Activity, Clock
 } from 'lucide-react'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
+  RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, Cell
+} from 'recharts'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { apiPost } from '../../../shared/lib/apiClient'
@@ -56,10 +59,12 @@ export default function ModelLab() {
   const sampleRows = useMemo(() => selectedTable?.sampleRows || analysis.customData?.sampleRows || [], [selectedTable, analysis])
 
   const allColumns = useMemo(() => {
-    if (selectedTable?.columns?.length) return selectedTable.columns.map(c => typeof c === 'string' ? c : c.name)
     if (sampleRows.length > 0) return Object.keys(sampleRows[0])
+    if (selectedTable?.columns?.length) return selectedTable.columns.map(c => typeof c === 'string' ? c : c.name)
     return []
   }, [selectedTable, sampleRows])
+
+  const isInsufficientDemoRows = !isCustom && sampleRows.length < 6
 
   useEffect(() => {
     if (allColumns.length > 0 && !allColumns.includes(targetCol)) {
@@ -71,6 +76,12 @@ export default function ModelLab() {
 
   const fetchRecommendations = async (tgt = targetCol) => {
     if (!tgt) return
+    if (isInsufficientDemoRows) {
+      setAdvice(null)
+      setBenchmarkResult(null)
+      setError('')
+      return
+    }
     setLoadingAdvice(true)
     setError('')
     setBenchmarkResult(null)
@@ -189,14 +200,106 @@ export default function ModelLab() {
     setTimeout(() => setCopiedCode(false), 1800)
   }
 
-  const chartData = useMemo(() => {
+  const shortAlgoName = (name = '') =>
+    name
+      .replace('K-Nearest Neighbors', 'KNN')
+      .replace('HistGradientBoosting', 'HistGB')
+      .replace('Logistic Regression', 'LogReg')
+      .replace('Ridge Regression', 'Ridge')
+      .replace('Dummy Baseline', 'Baseline')
+      .replace('Decision Tree', 'D-Tree')
+      .replace('Random Forest', 'R-Forest')
+
+  const isClassification = benchmarkResult?.task_type === 'classification'
+
+  const validComparison = useMemo(() => {
     if (!benchmarkResult?.comparison) return []
-    return benchmarkResult.comparison.map(c => ({
-      algorithm: c.algorithm.replace('K-Nearest Neighbors', 'KNN').replace('HistGradientBoosting', 'HistGB'),
-      Raw: c.raw_score ?? 0,
-      Preprocessed: c.preprocessed_score ?? 0
-    }))
+    return benchmarkResult.comparison.filter(c => (c.score ?? c.preprocessed_score) !== null && (c.score ?? c.preprocessed_score) !== undefined)
   }, [benchmarkResult])
+
+  const metricsChartData = useMemo(() => {
+    return validComparison.map(c => {
+      const p = c.preprocessed || c
+      if (isClassification) {
+        return {
+          algorithm: shortAlgoName(c.algorithm),
+          fullName: c.algorithm,
+          'F1 (%)': c.f1 ?? p.f1 ?? c.score ?? 0,
+          'Accuracy (%)': c.accuracy ?? p.accuracy ?? 0,
+          'Precision (%)': c.precision ?? p.precision ?? 0,
+          'Recall (%)': c.recall ?? p.recall ?? 0,
+        }
+      }
+      return {
+        algorithm: shortAlgoName(c.algorithm),
+        fullName: c.algorithm,
+        'CV R²': c.r2 ?? p.r2 ?? c.score ?? 0,
+        'Train R²': c.train_score ?? p.train_score ?? 0,
+      }
+    })
+  }, [validComparison, isClassification])
+
+  const generalizationChartData = useMemo(() => {
+    return validComparison.map(c => {
+      const p = c.preprocessed || c
+      return {
+        algorithm: shortAlgoName(c.algorithm),
+        fullName: c.algorithm,
+        'Train Score': c.train_score ?? p.train_score ?? 0,
+        'CV Score': c.score ?? c.preprocessed_score ?? 0,
+        overfitGap: c.overfit_gap ?? p.overfit_gap ?? 0,
+      }
+    })
+  }, [validComparison])
+
+  const regressionErrorChartData = useMemo(() => {
+    if (isClassification) return []
+    return validComparison.map(c => {
+      const p = c.preprocessed || c
+      return {
+        algorithm: shortAlgoName(c.algorithm),
+        fullName: c.algorithm,
+        RMSE: c.rmse ?? p.rmse ?? 0,
+        MAE: c.mae ?? p.mae ?? 0,
+      }
+    })
+  }, [validComparison, isClassification])
+
+  const radarAlgos = useMemo(() => {
+    if (!isClassification || validComparison.length === 0) return []
+    const nonBaseline = validComparison.filter(c => !c.algorithm.toLowerCase().includes('dummy'))
+    return (nonBaseline.length > 0 ? nonBaseline : validComparison).slice(0, 4)
+  }, [validComparison, isClassification])
+
+  const radarChartData = useMemo(() => {
+    if (!isClassification || radarAlgos.length === 0) return []
+    const axes = [
+      { metric: 'F1 Score', key: 'f1' },
+      { metric: 'Accuracy', key: 'accuracy' },
+      { metric: 'Precision', key: 'precision' },
+      { metric: 'Recall', key: 'recall' },
+    ]
+    return axes.map(ax => {
+      const row = { metric: ax.metric }
+      radarAlgos.forEach(a => {
+        const p = a.preprocessed || a
+        row[shortAlgoName(a.algorithm)] = a[ax.key] ?? p[ax.key] ?? 0
+      })
+      return row
+    })
+  }, [radarAlgos, isClassification])
+
+  const speedChartData = useMemo(() => {
+    const bestAlgo = benchmarkResult?.best_model?.algorithm
+    return validComparison.map(c => ({
+      algorithm: shortAlgoName(c.algorithm),
+      fullName: c.algorithm,
+      'Fit Time (ms)': c.fit_time_ms ?? 0,
+      isBest: c.algorithm === bestAlgo,
+    }))
+  }, [validComparison, benchmarkResult])
+
+  const RADAR_COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#a855f7']
 
   return (
     <div className="p-8 pb-20 max-w-7xl mx-auto w-full space-y-8">
@@ -207,9 +310,9 @@ export default function ModelLab() {
             <Cpu className="w-3.5 h-3.5" />
             <span>Supervised ML Benchmark Lab</span>
           </div>
-          <h1 className="text-3xl font-bold text-white mb-1">Raw vs. Preprocessed Algorithm Comparison</h1>
+          <h1 className="text-3xl font-bold text-white mb-1">Multi-Algorithm Performance Benchmark</h1>
           <p className="text-sm text-gray-400">
-            Compare multiple ML algorithms on uncleaned raw data versus preprocessed data using leakage-free cross-validation.
+            Evaluate and visualize how multiple ML algorithms perform on your dataset across accuracy, generalization, error, and speed using cross-validation.
           </p>
         </div>
 
@@ -254,15 +357,24 @@ export default function ModelLab() {
           <div className="flex items-end">
             <button
               onClick={runComparison}
-              disabled={runningBenchmark || !targetCol || loadingAdvice}
+              disabled={runningBenchmark || !targetCol || loadingAdvice || isInsufficientDemoRows}
               className="w-full py-2.5 bg-gradient-to-r from-primary to-secondary text-white rounded-lg text-sm font-bold hover:shadow-glow transition-all flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {runningBenchmark ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              {runningBenchmark ? 'Benchmarking...' : 'Compare Algorithms'}
+              {runningBenchmark ? 'Benchmarking...' : 'Run Algorithm Benchmark'}
             </button>
           </div>
         </div>
       </motion.div>
+
+      {isInsufficientDemoRows && (
+        <div className="p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30 text-yellow-200 text-sm flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-yellow-400" />
+          <span>
+            Built-in demo tables only contain {sampleRows.length} preview rows (6+ rows are required for cross-validation). Upload a CSV, JSON, SQL, or SQLite dataset to run ML benchmarking.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm flex items-center gap-2">
@@ -516,7 +628,7 @@ export default function ModelLab() {
         </div>
       )}
 
-      {/* Step 3: Results Comparison */}
+      {/* Step 3: Multi-Algorithm Results & Diagrams */}
       {benchmarkResult && (
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
           {/* Best Model + Quick Actions */}
@@ -528,10 +640,10 @@ export default function ModelLab() {
               <div>
                 <p className="text-xs uppercase font-bold text-green-400">Top Performing Model ({benchmarkResult.cv_folds}-Fold CV)</p>
                 <h3 className="text-2xl font-bold text-white">
-                  {benchmarkResult.best_model?.algorithm} — {benchmarkResult.best_model?.preprocessed_score} ({benchmarkResult.metric_label})
+                  {benchmarkResult.best_model?.algorithm} — {benchmarkResult.best_model?.score ?? benchmarkResult.best_model?.preprocessed_score} ({benchmarkResult.metric_label})
                 </h3>
                 <p className="text-xs text-gray-400">
-                  Raw rows: {benchmarkResult.raw_rows} → Cleaned rows: {benchmarkResult.preprocessed_rows} · Dropped: {benchmarkResult.dropped_columns?.length || 0} column(s)
+                  Rows evaluated: {benchmarkResult.rows_used ?? benchmarkResult.preprocessed_rows} · Features: {benchmarkResult.features_used?.length || 0} · Dropped: {benchmarkResult.dropped_columns?.length || 0} column(s) · Fit time: {benchmarkResult.best_model?.fit_time_ms ?? 0} ms
                 </p>
               </div>
             </div>
@@ -546,59 +658,222 @@ export default function ModelLab() {
             </div>
           </div>
 
-          {/* Chart + Leaderboard */}
+          {/* 2x2 Grid of Multi-Algorithm Performance Graphs */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Graph 1: Multi-Metric Performance Breakdown */}
             <div className="glass-dark p-6 rounded-2xl border border-white/10">
-              <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-                <Layers className="w-5 h-5 text-primary" /> Raw vs. Preprocessed ({benchmarkResult.metric_label})
-              </h3>
+              <div className="mb-4">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <BarChart3 className="w-5 h-5 text-primary" />
+                  {isClassification ? 'Classification Metrics by Algorithm' : 'Regression R² Score by Algorithm'}
+                </h3>
+                <p className="text-xs text-gray-400">
+                  {isClassification
+                    ? 'Weighted F1, Accuracy, Precision & Recall (%) compared across all evaluated models'
+                    : 'Cross-validated R² vs Train R² per algorithm (higher R² = better variance explained)'}
+                </p>
+              </div>
               <div className="h-[300px]">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData}>
+                  <BarChart data={metricsChartData}>
                     <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
                     <XAxis dataKey="algorithm" stroke="rgba(255,255,255,0.5)" tick={{ fontSize: 11 }} />
-                    <YAxis stroke="rgba(255,255,255,0.5)" />
+                    <YAxis stroke="rgba(255,255,255,0.5)" domain={isClassification ? [0, 100] : ['auto', 'auto']} />
                     <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }} />
                     <Legend />
-                    <Bar dataKey="Raw" fill="#64748b" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="Preprocessed" fill="#10b981" radius={[4, 4, 0, 0]} />
+                    {isClassification ? (
+                      <>
+                        <Bar dataKey="F1 (%)" fill="#10b981" radius={[4, 4, 0, 0]} />
+                        <Bar dataKey="Accuracy (%)" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                        <Bar dataKey="Precision (%)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                        <Bar dataKey="Recall (%)" fill="#a855f7" radius={[4, 4, 0, 0]} />
+                      </>
+                    ) : (
+                      <>
+                        <Bar dataKey="CV R²" fill="#10b981" radius={[4, 4, 0, 0]} />
+                        <Bar dataKey="Train R²" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                      </>
+                    )}
                   </BarChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            <div className="glass-dark p-6 rounded-2xl border border-white/10 overflow-x-auto">
-              <h3 className="text-lg font-bold text-white mb-4">Benchmark Leaderboard</h3>
-              <table className="w-full text-xs text-left">
-                <thead className="bg-dark-900 text-gray-300 border-b border-white/10">
-                  <tr>
-                    <th className="px-3 py-2.5">Algorithm</th>
-                    <th className="px-3 py-2.5">Raw</th>
-                    <th className="px-3 py-2.5">Preprocessed</th>
-                    <th className="px-3 py-2.5">Δ Change</th>
-                    <th className="px-3 py-2.5">Overfit Gap</th>
-                    <th className="px-3 py-2.5">Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/5">
-                  {benchmarkResult.comparison.map(row => {
-                    const delta = row.delta
-                    return (
-                      <tr key={row.algorithm} className="hover:bg-white/5">
-                        <td className="px-3 py-2.5 font-semibold text-white">{row.algorithm}</td>
-                        <td className="px-3 py-2.5 font-mono text-gray-400">{row.raw_score ?? 'Err'}</td>
-                        <td className="px-3 py-2.5 font-mono font-bold text-white">{row.preprocessed_score ?? 'Err'}</td>
-                        <td className={`px-3 py-2.5 font-mono font-bold ${delta > 0 ? 'text-green-400' : delta < 0 ? 'text-red-400' : 'text-gray-400'}`}>
-                          {delta !== null && delta !== undefined ? `${delta > 0 ? '+' : ''}${delta}` : '—'}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-gray-300">{row.overfit_gap ?? '—'}</td>
-                        <td className="px-3 py-2.5 font-mono text-gray-400">{row.fit_time_ms} ms</td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
+            {/* Graph 2: Train vs CV Generalization (Overfit Check) */}
+            <div className="glass-dark p-6 rounded-2xl border border-white/10">
+              <div className="mb-4">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Activity className="w-5 h-5 text-secondary" />
+                  Generalization Profile (Train vs. CV Score)
+                </h3>
+                <p className="text-xs text-gray-400">
+                  Large gap between Train Score and CV Score indicates overfitting on training folds
+                </p>
+              </div>
+              <div className="h-[300px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={generalizationChartData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                    <XAxis dataKey="algorithm" stroke="rgba(255,255,255,0.5)" tick={{ fontSize: 11 }} />
+                    <YAxis stroke="rgba(255,255,255,0.5)" domain={isClassification ? [0, 100] : ['auto', 'auto']} />
+                    <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }} />
+                    <Legend />
+                    <Bar dataKey="Train Score" fill="#6366f1" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="CV Score" fill="#10b981" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
             </div>
+
+            {/* Graph 3: Radar Footprint (Classification) OR Error Comparison RMSE & MAE (Regression) */}
+            <div className="glass-dark p-6 rounded-2xl border border-white/10">
+              <div className="mb-4">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Layers className="w-5 h-5 text-accent" />
+                  {isClassification ? 'Top Models Metric Balance (Radar)' : 'Prediction Error Comparison (RMSE & MAE)'}
+                </h3>
+                <p className="text-xs text-gray-400">
+                  {isClassification
+                    ? 'Multi-dimensional balance across F1, Accuracy, Precision & Recall for top algorithms'
+                    : 'Lower RMSE and MAE indicate smaller average prediction errors'}
+                </p>
+              </div>
+              <div className="h-[300px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  {isClassification ? (
+                    <RadarChart data={radarChartData} cx="50%" cy="50%" outerRadius="72%">
+                      <PolarGrid stroke="rgba(255,255,255,0.12)" />
+                      <PolarAngleAxis dataKey="metric" tick={{ fill: '#cbd5e1', fontSize: 12 }} />
+                      <PolarRadiusAxis angle={30} domain={[0, 100]} tick={{ fill: '#64748b', fontSize: 10 }} />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }} />
+                      <Legend />
+                      {radarAlgos.map((a, idx) => {
+                        const short = shortAlgoName(a.algorithm)
+                        const color = RADAR_COLORS[idx % RADAR_COLORS.length]
+                        return (
+                          <Radar
+                            key={a.algorithm}
+                            name={short}
+                            dataKey={short}
+                            stroke={color}
+                            fill={color}
+                            fillOpacity={0.16}
+                          />
+                        )
+                      })}
+                    </RadarChart>
+                  ) : (
+                    <BarChart data={regressionErrorChartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                      <XAxis dataKey="algorithm" stroke="rgba(255,255,255,0.5)" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="rgba(255,255,255,0.5)" />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }} />
+                      <Legend />
+                      <Bar dataKey="RMSE" fill="#f43f5e" radius={[4, 4, 0, 0]} />
+                      <Bar dataKey="MAE" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  )}
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Graph 4: Execution Speed Comparison */}
+            <div className="glass-dark p-6 rounded-2xl border border-white/10">
+              <div className="mb-4">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Clock className="w-5 h-5 text-yellow-400" />
+                  Training & CV Speed (Fit Time in ms)
+                </h3>
+                <p className="text-xs text-gray-400">
+                  Total cross-validation training latency per algorithm (lower = faster training & iteration)
+                </p>
+              </div>
+              <div className="h-[300px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={speedChartData} layout="vertical" margin={{ left: 10, right: 20 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                    <XAxis type="number" stroke="rgba(255,255,255,0.5)" />
+                    <YAxis dataKey="algorithm" type="category" width={80} stroke="rgba(255,255,255,0.65)" tick={{ fontSize: 11 }} />
+                    <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '8px' }} />
+                    <Bar dataKey="Fit Time (ms)" radius={[0, 4, 4, 0]}>
+                      {speedChartData.map((entry, idx) => (
+                        <Cell key={entry.algorithm || idx} fill={entry.isBest ? '#10b981' : '#38bdf8'} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+
+          {/* Detailed Ranked Benchmark Leaderboard */}
+          <div className="glass-dark p-6 rounded-2xl border border-white/10 overflow-x-auto">
+            <h3 className="text-lg font-bold text-white mb-4">Algorithm Benchmark Leaderboard</h3>
+            <table className="w-full text-xs text-left">
+              <thead className="bg-dark-900 text-gray-300 border-b border-white/10">
+                <tr>
+                  <th className="px-3 py-2.5">Rank</th>
+                  <th className="px-3 py-2.5">Algorithm</th>
+                  {isClassification ? (
+                    <>
+                      <th className="px-3 py-2.5">F1 (%)</th>
+                      <th className="px-3 py-2.5">Accuracy (%)</th>
+                      <th className="px-3 py-2.5">Precision (%)</th>
+                      <th className="px-3 py-2.5">Recall (%)</th>
+                      <th className="px-3 py-2.5">Train F1 (%)</th>
+                    </>
+                  ) : (
+                    <>
+                      <th className="px-3 py-2.5">R² (CV)</th>
+                      <th className="px-3 py-2.5">RMSE</th>
+                      <th className="px-3 py-2.5">MAE</th>
+                      <th className="px-3 py-2.5">Train R²</th>
+                    </>
+                  )}
+                  <th className="px-3 py-2.5">Overfit Gap</th>
+                  <th className="px-3 py-2.5">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {benchmarkResult.comparison.map((row, idx) => {
+                  const p = row.preprocessed || row
+                  const rank = row.rank ?? idx + 1
+                  const score = row.score ?? row.preprocessed_score
+                  const gap = row.overfit_gap ?? p.overfit_gap
+                  const highGap = isClassification ? (gap ?? 0) > 12 : (gap ?? 0) > 0.15
+                  return (
+                    <tr key={row.algorithm} className={`hover:bg-white/5 ${rank === 1 && score !== null ? 'bg-green-500/5' : ''}`}>
+                      <td className="px-3 py-2.5 font-mono">
+                        <span className={`px-2 py-0.5 rounded font-bold ${rank === 1 && score !== null ? 'bg-green-500/20 text-green-300' : 'bg-white/5 text-gray-400'}`}>
+                          #{rank}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 font-semibold text-white">{row.algorithm}</td>
+                      {isClassification ? (
+                        <>
+                          <td className="px-3 py-2.5 font-mono font-bold text-green-300">{row.f1 ?? p.f1 ?? score ?? 'Err'}</td>
+                          <td className="px-3 py-2.5 font-mono text-white">{row.accuracy ?? p.accuracy ?? 'Err'}</td>
+                          <td className="px-3 py-2.5 font-mono text-gray-300">{row.precision ?? p.precision ?? '—'}</td>
+                          <td className="px-3 py-2.5 font-mono text-gray-300">{row.recall ?? p.recall ?? '—'}</td>
+                          <td className="px-3 py-2.5 font-mono text-gray-400">{row.train_score ?? p.train_score ?? '—'}</td>
+                        </>
+                      ) : (
+                        <>
+                          <td className="px-3 py-2.5 font-mono font-bold text-green-300">{row.r2 ?? p.r2 ?? score ?? 'Err'}</td>
+                          <td className="px-3 py-2.5 font-mono text-white">{row.rmse ?? p.rmse ?? 'Err'}</td>
+                          <td className="px-3 py-2.5 font-mono text-gray-300">{row.mae ?? p.mae ?? '—'}</td>
+                          <td className="px-3 py-2.5 font-mono text-gray-400">{row.train_score ?? p.train_score ?? '—'}</td>
+                        </>
+                      )}
+                      <td className={`px-3 py-2.5 font-mono font-semibold ${highGap ? 'text-yellow-400' : 'text-gray-300'}`}>
+                        {gap ?? '—'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-gray-400">{row.fit_time_ms} ms</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
           </div>
 
           {/* DS Explanation */}

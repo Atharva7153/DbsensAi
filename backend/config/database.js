@@ -61,3 +61,27 @@ export const dbAll = (query, params = [], workspaceId = 'default') =>
       else resolve(rows)
     })
   })
+
+/** Close any cached SQLite handle for a workspace so the file can be safely replaced on disk. */
+export const closeWorkspaceDb = (workspaceId = 'default') =>
+  new Promise((resolve) => {
+    const ws = sanitizeWorkspaceId(workspaceId)
+    const db = dbConnections.get(ws)
+    if (!db) return resolve()
+    dbConnections.delete(ws)
+    db.close(() => resolve())
+  })
+
+/** Drop all previous user tables in a workspace SQLite DB before ingesting a new upload. */
+export async function clearWorkspaceTables(workspaceId = 'default') {
+  const rows = await dbAll(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+    [],
+    workspaceId
+  )
+  for (const row of rows || []) {
+    if (!row?.name) continue
+    const safeName = String(row.name).replace(/"/g, '""')
+    await dbRun(`DROP TABLE IF EXISTS "${safeName}"`, [], workspaceId)
+  }
+}

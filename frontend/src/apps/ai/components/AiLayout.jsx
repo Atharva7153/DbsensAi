@@ -15,7 +15,7 @@ export default function AiLayout({ children }) {
   return (
     <div className="flex min-h-screen bg-dark-950">
       <AiSidebar />
-      <div className="flex-1 lg:pl-64 flex flex-col pt-16">
+      <div className="flex-1 min-w-0 overflow-x-hidden lg:pl-64 flex flex-col pt-16 pb-16">
         <motion.main
           key={location.pathname}
           initial={{ opacity: 0, y: 15 }}

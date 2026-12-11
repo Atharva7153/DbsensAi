@@ -146,12 +146,7 @@ export default function DataExplorer() {
    * colNamesForCounting: ONLY keys that actually exist in the row data.
    * Prevents schema-only columns (not in INSERT INTO rows) from inflating the missing count.
    */
-  const colNamesForCounting = useMemo(() => {
-    if (sampleRows.length === 0) return colNames
-    const rowKeys = new Set(Object.keys(sampleRows[0]))
-    const schemaInRows = colNames.filter(c => rowKeys.has(c))
-    return schemaInRows.length > 0 ? schemaInRows : Array.from(rowKeys)
-  }, [colNames, sampleRows])
+  const colNamesForCounting = colNames
 
   // Problem Count Diagnostics — uses colNamesForCounting so counts match what's visible in the table
   const counts = useMemo(() => {

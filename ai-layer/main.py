@@ -10,14 +10,28 @@ from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 import json
 import os
+import re
 
 from context import request_gateway_url
 from llm_factory import invoke_llm
 from agents.master_agent import MasterAgent
 from agents.rag_agent import RAGKnowledgeAgent
+from agents.visualization_agent import VisualizationAgent
 from ml_router import router as ml_router
 from eda_router import router as eda_router
 from benchmark_router import router as benchmark_router
+
+def _sanitize_markdown_mermaid_blocks(text: str) -> str:
+    """Clean any fenced Mermaid blocks in Markdown responses using VisualizationAgent rules."""
+    if not text or not isinstance(text, str):
+        return text
+
+    def _replace_fence(match):
+        sanitized = VisualizationAgent.sanitize_mermaid_code(match.group(1))
+        return f"```mermaid\n{sanitized}\n```" if sanitized else ""
+
+    return re.sub(r"```mermaid\s*([\s\S]*?)```", _replace_fence, text, flags=re.IGNORECASE)
+
 
 env_path = os.path.join(os.path.dirname(__file__), "../.env")
 load_dotenv(env_path)
@@ -183,7 +197,7 @@ Context:
         llm_res = invoke_llm(messages, temperature=0.2, max_tokens=1200)
         return {
             "success": True,
-            "answer": llm_res["content"],
+            "answer": _sanitize_markdown_mermaid_blocks(llm_res["content"]),
             "confidence": 96 if context_source == "ChromaDB vector search" else 88,
             "provider": f"{llm_res['provider']} ({llm_res['model']})",
             "model": llm_res["model"],
@@ -216,7 +230,7 @@ def chat(request: ChatRequest):
         llm_res = invoke_llm(lc_messages, temperature=0.3, max_tokens=1200)
         return {
             "success": True,
-            "response": llm_res["content"],
+            "response": _sanitize_markdown_mermaid_blocks(llm_res["content"]),
             "provider": f"{llm_res['provider']} ({llm_res['model']})",
             "model": llm_res["model"],
         }

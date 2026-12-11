@@ -262,7 +262,11 @@ ${JSON.stringify(sampleDataForPrompt, null, 2)}
 
 Please provide a beautifully formatted Markdown analysis grounded in the statistics above. Focus on the relationship between these specific inputs and the target.
 CRITICAL INSTRUCTION: DO NOT output any reasoning trace, chain of thought, or <think> tags. Provide ONLY your final structured insights.
-IMPORTANT VISUALS: Include at least one \`mermaid\` code block diagram demonstrating feature relationships, plus a concise Markdown summary table. Keep under 600 words.`
+IMPORTANT VISUALS: Include ONE valid Mermaid v11 \`mermaid\` code block diagram showing feature-to-target relationships plus a concise Markdown summary table. Follow these strict Mermaid rules:
+- Start the block with \`flowchart LR\` or \`flowchart TD\` (do NOT use bare \`graph\`).
+- Use simple alphanumeric/underscore node IDs (e.g., \`f_age\`, \`f_fare\`, \`target_out\`) — never spaces, hyphens, or the word \`end\` as an ID.
+- Wrap EVERY node label in double quotes, replacing any inner quotes with single quotes, e.g. \`f_sal["Salaries (Mean: 3.2L)"] --> target_out["Rating"]\`.
+- Never place raw \`<br>\` tags, HTML, or explanatory text inside the \`mermaid\` code fence. Keep under 600 words.`
 
       const response = await apiPost('/api/chat', { 
         messages: [{ role: 'user', content: prompt }] 
@@ -288,6 +292,41 @@ IMPORTANT VISUALS: Include at least one \`mermaid\` code block diagram demonstra
     }
   }
 
+  // Normalize AI-generated Mermaid blocks to avoid common Mermaid v11 syntax pitfalls
+  const sanitizeMermaidBlock = (raw) => {
+    if (!raw || typeof raw !== 'string') return ''
+    let text = raw.replace(/\r\n/g, '\n').replace(/[“”]/g, '"').replace(/[‘’]/g, "'").trim()
+    const fence = text.match(/```(?:mermaid)?\s*([\s\S]*?)```/i)
+    if (fence) text = fence[1].trim()
+
+    const lines = text.split('\n').map(l => l.trimEnd()).filter(Boolean)
+    const headers = ['flowchart', 'graph', 'erdiagram', 'sequencediagram', 'classdiagram', 'statediagram', 'pie']
+    const startIdx = lines.findIndex(ln => {
+      const tok = ln.trim().split(/\s+/)[0]?.toLowerCase() || ''
+      return headers.some(h => tok.startsWith(h))
+    })
+    const trimmed = startIdx >= 0 ? lines.slice(startIdx) : lines
+    if (trimmed.length === 0) return ''
+
+    const firstLower = trimmed[0].trim().toLowerCase()
+    if (firstLower === 'graph' || firstLower === 'flowchart') {
+      trimmed[0] = 'flowchart TD'
+    }
+
+    return trimmed
+      .filter(line => !line.trim().startsWith('`'))
+      .map((line, i) => {
+        if (i === 0) return line.trim()
+        return line
+          .replace(/<br\s*\/?>/gi, ' ')
+          .replace(/\bend\s*(\[|\(|\{)/g, 'n_end$1')
+          .replace(/(\b[A-Za-z_][A-Za-z0-9_]*)\[([^"\[\]\n][^\]\n]*)\]/g, (_, id, label) => {
+            const cleanLbl = label.replace(/"/g, "'").trim()
+            return `${id}["${cleanLbl}"]`
+          })
+      }).join('\n')
+  }
+
   // Common markdown renderer config
   const renderMarkdown = (text) => (
     <div className="prose prose-invert prose-p:text-gray-300 prose-headings:text-white max-w-none w-full">
@@ -308,9 +347,10 @@ IMPORTANT VISUALS: Include at least one \`mermaid\` code block diagram demonstra
           td: ({node, ...props}) => <td className="px-6 py-4 border-b border-white/5 group-hover:bg-white/5 transition-colors" {...props} />,
           tr: ({node, ...props}) => <tr className="group hover:bg-white/5 transition-colors" {...props} />,
           code: ({node, inline, className, children, ...props}) => {
-            const match = /language-(\w+)/.exec(className || '')
-            if (!inline && match && match[1] === 'mermaid') {
-              return <Mermaid chart={String(children).replace(/\n$/, '')} />
+            const match = /language-(\w+)/i.exec(className || '')
+            if (!inline && match && match[1].toLowerCase() === 'mermaid') {
+              const cleaned = sanitizeMermaidBlock(String(children).replace(/\n$/, ''))
+              return <Mermaid chart={cleaned} onRetry={generateInsights} />
             }
             return <code className={`${className} bg-primary/10 px-1.5 py-0.5 rounded-md text-primary text-[13px] font-mono border border-primary/20`} {...props}>{children}</code>
           },

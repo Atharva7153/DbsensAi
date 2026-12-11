@@ -9,7 +9,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import Papa from 'papaparse'
-import { dbRun, getWorkspaceDbPath } from '../config/database.js'
+import { dbRun, getWorkspaceDbPath, clearWorkspaceTables, closeWorkspaceDb } from '../config/database.js'
 import { getLLMClient } from '../services/llmService.js'
 import { parseSqlDump } from '../lib/sqlParser.js'
 import { getWorkspaceId } from '../lib/security.js'
@@ -93,9 +93,9 @@ router.post('/api/upload-csv', upload.single('file'), (req, res) => {
 
       const tableName = req.file.originalname.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase()
 
-      // --- SQLITE DATA INGESTION (Workspace Isolated) ---
+      // --- SQLITE DATA INGESTION (Workspace Isolated, replaces prior dataset) ---
       try {
-        await dbRun(`DROP TABLE IF EXISTS "${tableName}"`, [], workspaceId);
+        await clearWorkspaceTables(workspaceId);
         const colDefs = columns.map(c => `"${c.name.replace(/"/g, '')}" ${c.type}`).join(', ')
         await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`, [], workspaceId);
         
@@ -371,9 +371,9 @@ router.post('/api/upload-json', upload.single('file'), async (req, res) => {
 
     const tableName = req.file.originalname.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase()
 
-    // SQLite data ingestion (workspace isolated)
+    // SQLite data ingestion (workspace isolated, replaces prior dataset)
+    await clearWorkspaceTables(workspaceId);
     await dbRun('BEGIN TRANSACTION', [], workspaceId);
-    await dbRun(`DROP TABLE IF EXISTS "${tableName}"`, [], workspaceId);
     
     const colDefs = columns.map(c => `"${c.name.replace(/"/g, '')}" ${c.type}`).join(', ');
     await dbRun(`CREATE TABLE "${tableName}" (${colDefs})`, [], workspaceId);
@@ -439,8 +439,9 @@ router.post('/api/upload-sql', upload.single('file'), async (req, res) => {
     const sqlContent = readUploadedTextAndCleanup(req.file)
     const parsed = parseSqlDump(sqlContent, req.file.originalname)
 
-    // --- SQLITE DATA INGESTION (Workspace Isolated) ---
+    // --- SQLITE DATA INGESTION (Workspace Isolated, replaces prior dataset) ---
     try {
+      await clearWorkspaceTables(workspaceId);
       await dbRun('BEGIN TRANSACTION', [], workspaceId);
       for (const table of parsed.tables) {
         const tName = table.name.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
@@ -664,6 +665,7 @@ router.post('/api/upload-sqlite', upload.single('file'), async (req, res) => {
   const workspaceId = getWorkspaceId(req)
   try {
     const destPath = getWorkspaceDbPath(workspaceId)
+    await closeWorkspaceDb(workspaceId)
     fs.copyFileSync(req.file.path, destPath)
     try { fs.unlinkSync(req.file.path) } catch {}
 

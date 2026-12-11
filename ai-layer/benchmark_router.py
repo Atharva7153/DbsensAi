@@ -87,6 +87,10 @@ def _detect_task_type(target_series: pd.Series) -> str:
         return "classification"
     if pd.api.types.is_bool_dtype(clean):
         return "classification"
+    if not pd.api.types.is_numeric_dtype(clean) and _is_dirty_numeric(clean):
+        clean = clean.apply(extract_number).dropna()
+        if clean.empty:
+            return "classification"
     if pd.api.types.is_numeric_dtype(clean):
         n_unique = clean.nunique()
         if pd.api.types.is_integer_dtype(clean) and n_unique <= 15:
@@ -502,7 +506,7 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
             data=req.data,
             db_config=req.db_config,
             workspace_id=req.workspace_id,
-            row_limit=5000,
+            row_limit=20000,
         )
         df_raw = df_raw.replace(r"^\s*$", np.nan, regex=True)
 
@@ -527,55 +531,18 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
             if df_raw[req.target_column].astype(str).nunique() < 2:
                 raise ValueError(f"Target column '{req.target_column}' has fewer than 2 distinct classes after grouping.")
 
-        # Prepare Target
+        # Prepare Target (parse dirty-numeric targets like '10L' or '72.9k' and drop placeholders like '--')
         y_raw_series = df_raw[req.target_column]
         if task_type == "regression" and not pd.api.types.is_numeric_dtype(y_raw_series):
-            y_raw_series = y_raw_series.apply(extract_number)
-            valid_mask = y_raw_series.notna()
-            df_raw = df_raw.loc[valid_mask].reset_index(drop=True)
-            y_raw_series = y_raw_series.loc[valid_mask].reset_index(drop=True)
+            y_parsed = y_raw_series.apply(extract_number)
+            valid_mask = y_parsed.notna()
+            df_raw = df_raw.loc[valid_mask].copy()
+            df_raw[req.target_column] = y_parsed.loc[valid_mask].astype(float)
+            df_raw = df_raw.reset_index(drop=True)
+            if len(df_raw) < 6:
+                raise ValueError(f"At least 6 valid numeric rows are required for regression on '{req.target_column}'.")
 
-        # ── 1. RAW / BASELINE DATASET (Minimal survival only, no cleaning/scaling) ──
-        X_raw = df_raw.drop(columns=[req.target_column]).copy()
-        raw_num_cols = [c for c in X_raw.columns if pd.api.types.is_numeric_dtype(X_raw[c])]
-        raw_cat_cols = [c for c in X_raw.columns if c not in raw_num_cols]
-        for c in raw_cat_cols:
-            X_raw[c] = X_raw[c].astype(str)
-
-        raw_transformers = []
-        if raw_num_cols:
-            raw_transformers.append(("num", SimpleImputer(strategy="mean"), raw_num_cols))
-        if raw_cat_cols:
-            raw_transformers.append((
-                "cat",
-                Pipeline([
-                    ("imp", SimpleImputer(strategy="constant", fill_value="Missing")),
-                    ("ord", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)),
-                ]),
-                raw_cat_cols,
-            ))
-        raw_preprocessor = ColumnTransformer(raw_transformers)
-
-        if task_type == "classification":
-            le = LabelEncoder()
-            y_raw = le.fit_transform(y_raw_series.astype(str))
-            min_class_count = int(pd.Series(y_raw).value_counts().min())
-            if min_class_count >= 2:
-                raw_folds = max(2, min(int(cfg.cv_folds), min_class_count, 5))
-                raw_cv = StratifiedKFold(n_splits=raw_folds, shuffle=True, random_state=42)
-            else:
-                raw_folds = max(2, min(int(cfg.cv_folds), len(df_raw) // 3, 5))
-                raw_cv = KFold(n_splits=raw_folds, shuffle=True, random_state=42)
-        else:
-            y_raw = y_raw_series.astype(float).to_numpy()
-            raw_folds = max(2, min(int(cfg.cv_folds), len(df_raw) // 3, 5))
-            raw_cv = KFold(n_splits=raw_folds, shuffle=True, random_state=42)
-
-        raw_results = _evaluate_suite(
-            X_raw, y_raw, raw_preprocessor, task_type, raw_cv, handle_imbalance=False, selected_algos=req.algorithms
-        )
-
-        # ── 2. PREPROCESSED DATASET (User's Recommended / Guided / Custom pipeline) ──
+        # ── PREPROCESSED DATASET (User's Recommended / Guided / Custom pipeline) ──
         df_prep = df_raw.copy()
         if cfg.drop_duplicates:
             df_prep = df_prep.drop_duplicates().reset_index(drop=True)
@@ -667,30 +634,34 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
             X_prep, y_prep, prep_preprocessor, task_type, prep_cv, handle_imbalance=cfg.handle_imbalance, selected_algos=req.algorithms
         )
 
-        # Combine side-by-side comparison
-        raw_map = {r["algorithm"]: r for r in raw_results}
+        # Rank and format multi-algorithm benchmark results
         comparison = []
         for p in prep_results:
-            algo = p["algorithm"]
-            r = raw_map.get(algo, {})
-            raw_score = r.get("primary_metric")
-            prep_score = p.get("primary_metric")
-            delta = None
-            if raw_score is not None and prep_score is not None:
-                delta = round(prep_score - raw_score, 4 if task_type == "regression" else 2)
+            score = p.get("primary_metric")
             comparison.append({
-                "algorithm": algo,
-                "raw": r,
-                "preprocessed": p,
-                "raw_score": raw_score,
-                "preprocessed_score": prep_score,
-                "delta": delta,
+                "algorithm": p["algorithm"],
+                "score": score,
+                "preprocessed_score": score,
+                "accuracy": p.get("accuracy"),
+                "f1": p.get("f1"),
+                "precision": p.get("precision"),
+                "recall": p.get("recall"),
+                "r2": p.get("r2"),
+                "rmse": p.get("rmse"),
+                "mae": p.get("mae"),
+                "train_score": p.get("train_score"),
                 "overfit_gap": p.get("overfit_gap"),
                 "fit_time_ms": p.get("fit_time_ms"),
+                "error": p.get("error"),
+                "preprocessed": p,
             })
 
-        valid_comp = [c for c in comparison if c["preprocessed_score"] is not None]
-        best_entry = max(valid_comp, key=lambda x: x["preprocessed_score"]) if valid_comp else None
+        comparison.sort(key=lambda x: (x["score"] is None, -(x["score"] if x["score"] is not None else 0.0)))
+        for idx, entry in enumerate(comparison, start=1):
+            entry["rank"] = idx
+
+        valid_comp = [c for c in comparison if c["score"] is not None]
+        best_entry = valid_comp[0] if valid_comp else None
         best_algo_name = best_entry["algorithm"] if best_entry else "Random Forest"
 
         # Grounded DS critique (LLM with deterministic fallback)
@@ -698,37 +669,68 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
         try:
             prompt_payload = [
                 {
+                    "rank": c["rank"],
                     "algorithm": c["algorithm"],
-                    "raw_score": c["raw_score"],
-                    "preprocessed_score": c["preprocessed_score"],
-                    "delta": c["delta"],
+                    "score": c["score"],
+                    "train_score": c["train_score"],
                     "overfit_gap": c["overfit_gap"],
+                    "fit_time_ms": c["fit_time_ms"],
+                    **({"accuracy": c["accuracy"], "precision": c["precision"], "recall": c["recall"]} if task_type == "classification" else {"rmse": c["rmse"], "mae": c["mae"]}),
                 }
                 for c in comparison
             ]
-            prompt = f"""You are a Senior Data Scientist. Explain the Raw vs. Preprocessed algorithm benchmark results below.
-Task: {task_type.upper()} on target '{req.target_column}'.
+            prompt = f"""You are a Senior Data Scientist. Explain the multi-algorithm benchmark performance below.
+Task: {task_type.upper()} on target '{req.target_column}' ({len(df_prep)} rows, {len(feature_cols)} features, {prep_folds}-fold CV).
 Applied preprocessing: {cfg.model_dump()}
-Metrics ({'Weighted F1 %' if task_type == 'classification' else 'R² Score'}):
+Algorithm Results ({'Weighted F1 %' if task_type == 'classification' else 'R² Score'}):
 {json.dumps(prompt_payload, indent=2)}
 
 Give a concise 3-4 bullet explanation grounded strictly in the numbers above:
-- Which model won and why
-- Which models benefited most from preprocessing (e.g., scaling/encoding/outlier handling)
-- Any overfitting warning if overfit_gap is high."""
+- Which algorithm won and how much it outperformed the runner-up and baseline
+- How different model families (linear/distance-based vs. decision tree/ensemble) performed on this dataset
+- Speed vs. performance trade-offs and any overfitting risk (high overfit_gap)."""
             llm_res = invoke_llm([HumanMessage(content=prompt)], temperature=0.2, max_tokens=600)
             ds_explanation = llm_res["content"]
         except Exception:
             if best_entry:
                 unit = "% F1" if task_type == "classification" else " R²"
-                sign = "+" if (best_entry.get("delta") or 0) >= 0 else ""
+                gap = best_entry.get("overfit_gap")
+                gap_note = f" Overfit gap: {gap}." if gap is not None else ""
                 ds_explanation = (
-                    f"**Top Model:** {best_algo_name} achieved **{best_entry['preprocessed_score']}{unit}** "
-                    f"({sign}{best_entry.get('delta', 0)}{unit} vs. raw baseline) across {prep_folds}-fold CV."
+                    f"**Top Model (#1):** {best_algo_name} achieved **{best_entry['score']}{unit}** "
+                    f"across {prep_folds}-fold cross-validation in **{best_entry.get('fit_time_ms', 0)} ms**.{gap_note}"
                 )
 
-        # Cleaned CSV preview (first 500 rows)
-        cleaned_csv = df_prep.head(500).to_csv(index=False)
+        # Build cleaned CSV export (all prepared rows, with imputation + optional IQR outlier clipping, keeping readable units)
+        df_export = df_prep.copy()
+        for c in prep_num_cols:
+            s_num = pd.to_numeric(df_export[c], errors="coerce")
+            if cfg.numeric_imputation == "mean":
+                fill_val = s_num.mean()
+            elif cfg.numeric_imputation == "most_frequent":
+                mode_vals = s_num.mode(dropna=True)
+                fill_val = mode_vals.iloc[0] if not mode_vals.empty else s_num.median()
+            else:
+                fill_val = s_num.median()
+            if pd.notna(fill_val):
+                s_num = s_num.fillna(fill_val)
+            if cfg.outlier_strategy == "iqr_clip" and s_num.notna().sum() >= 4:
+                q1, q3 = s_num.quantile(0.25), s_num.quantile(0.75)
+                iqr = q3 - q1
+                if iqr > 0:
+                    s_num = s_num.clip(q1 - 1.5 * iqr, q3 + 1.5 * iqr)
+            df_export[c] = s_num
+
+        for c in prep_cat_cols:
+            s_cat = df_export[c]
+            if cfg.categorical_imputation == "constant_unknown":
+                df_export[c] = s_cat.fillna("Unknown")
+            else:
+                mode_vals = s_cat.mode(dropna=True)
+                fill_val = mode_vals.iloc[0] if not mode_vals.empty else "Unknown"
+                df_export[c] = s_cat.fillna(fill_val)
+
+        cleaned_csv = df_export.to_csv(index=False)
 
         return {
             "success": True,
@@ -736,6 +738,8 @@ Give a concise 3-4 bullet explanation grounded strictly in the numbers above:
             "metric_label": "Weighted F1 (%)" if task_type == "classification" else "R² Score",
             "raw_rows": len(df_raw),
             "preprocessed_rows": len(df_prep),
+            "rows_used": len(df_prep),
+            "cleaned_rows": len(df_export),
             "features_used": feature_cols,
             "dropped_columns": drop_set,
             "cv_folds": prep_folds,

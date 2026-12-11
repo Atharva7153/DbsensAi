@@ -9,9 +9,9 @@ import { motion } from 'framer-motion'
 import { Upload as UploadIcon, FileJson, Database, ShoppingCart, Stethoscope, GraduationCap, Landmark, ArrowRight, CheckCircle2, AlertCircle, RefreshCw, Loader2 } from 'lucide-react'
 import axios from 'axios'
 import Papa from 'papaparse'
-import { apiPost } from '../lib/apiClient'
+import { apiPost, rotateWorkspaceId } from '../lib/apiClient'
 import { parseSqlDump } from '../lib/sqlParser'
-import { createAnalysisForDataset, saveAnalysis, DATASETS } from '../lib/analysisState'
+import { createAnalysisForDataset, saveAnalysis, clearAnalysis, DATASETS } from '../lib/analysisState'
 import { useServerStatus } from '../context/ServerStatusContext'
 
 export default function UploadPage() {
@@ -74,6 +74,10 @@ export default function UploadPage() {
       startAnalysis('E-Commerce Dataset')
       return
     }
+
+    // Ensure every new file upload gets a clean workspace & fresh localStorage state
+    clearAnalysis()
+    rotateWorkspaceId()
 
     if (uploadedFile.name.toLowerCase().endsWith('.csv')) {
       setIsUploading(true)
@@ -278,6 +282,8 @@ export default function UploadPage() {
     e.preventDefault()
     setIsUploading(true)
     setUploadError(null)
+    clearAnalysis()
+    rotateWorkspaceId()
 
     try {
       const response = await apiPost('/api/connect-db', dbConfig)

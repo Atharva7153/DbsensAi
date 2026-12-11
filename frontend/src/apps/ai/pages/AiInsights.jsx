@@ -95,7 +95,7 @@ const CATEGORY_META = {
   business: { label: 'Business', icon: TrendingUp, color: 'text-green-400' },
 }
 
-function InsightCard({ insight, idx }) {
+const InsightCard = React.forwardRef(function InsightCard({ insight, idx }, ref) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
   const sev = SEV[insight.severity] || SEV.info
@@ -106,6 +106,7 @@ function InsightCard({ insight, idx }) {
 
   return (
     <motion.div
+      ref={ref}
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.25, delay: idx * 0.055 }}
@@ -213,7 +214,7 @@ function InsightCard({ insight, idx }) {
       </div>
     </motion.div>
   )
-}
+})
 
 function ProblemRow({ p, idx, isSql }) {
   const sev = SEV[p.severity] || SEV.warning

@@ -21,6 +21,17 @@ export function getWorkspaceId() {
   }
 }
 
+/** Generate a fresh workspace ID before uploading a new dataset so old state never leaks. */
+export function rotateWorkspaceId() {
+  try {
+    const id = `ws_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`
+    localStorage.setItem(WORKSPACE_KEY, id)
+    return id
+  } catch {
+    return 'default'
+  }
+}
+
 export function setAuthToken(token) {
   try {
     if (token) localStorage.setItem(AUTH_TOKEN_KEY, token)

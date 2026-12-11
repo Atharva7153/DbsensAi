@@ -8,6 +8,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { apiPost } from '../../../shared/lib/apiClient'
 import { loadAnalysis, queryRAGKnowledgeBase } from '../../../shared/lib/analysisState'
+import Mermaid from '../../../shared/components/Mermaid'
 
 export default function RAGKnowledge() {
   const [analysis] = useState(() => loadAnalysis())
@@ -208,7 +209,20 @@ export default function RAGKnowledge() {
                           <p className="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap">{msg.content}</p>
                         ) : (
                           <div className="markdown-body">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm]}
+                              components={{
+                                code: ({ inline, className, children, ...props }) => {
+                                  const match = /language-(\w+)/i.exec(className || '')
+                                  if (!inline && match && match[1].toLowerCase() === 'mermaid') {
+                                    return <Mermaid chart={String(children).replace(/\n$/, '')} />
+                                  }
+                                  return <code className={className} {...props}>{children}</code>
+                                }
+                              }}
+                            >
+                              {msg.content}
+                            </ReactMarkdown>
                           </div>
                         )}
                       </div>
