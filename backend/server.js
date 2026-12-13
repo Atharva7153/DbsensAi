@@ -17,6 +17,7 @@ import dbRoutes from './routes/dbRoutes.js'
 import uploadRoutes from './routes/uploadRoutes.js'
 import analysisRoutes from './routes/analysisRoutes.js'
 import authRoutes from './routes/authRoutes.js'
+import businessRoutes from './routes/business/index.js'
 import { attachAuthContext } from './lib/security.js'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -40,6 +41,7 @@ app.use('/', viewRoutes)
 app.use('/', dbRoutes)
 app.use('/', uploadRoutes)
 app.use('/', analysisRoutes)
+app.use('/api/business', businessRoutes)
 
 // Serve Frontend Static Build if available (Unified Deployment)
 const frontendDistPath = path.resolve(__dirname, '../frontend/dist')

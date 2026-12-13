@@ -4,12 +4,12 @@ import BusinessSidebar from './BusinessSidebar'
 import { loadAnalysis } from '../../../shared/lib/analysisState'
 import { motion } from 'framer-motion'
 
-export default function BusinessLayout({ children }) {
+export default function BusinessLayout({ children, allowWithoutAnalysis = false }) {
   const analysis = loadAnalysis()
   const location = useLocation()
 
-  if (!analysis || !analysis.hasAnalysis) {
-    return <Navigate to="/upload" state={{ from: location }} replace />
+  if (!allowWithoutAnalysis && (!analysis || !analysis.hasAnalysis)) {
+    return <Navigate to="/" state={{ from: location }} replace />
   }
 
   return (

@@ -1,692 +1,767 @@
-import React, { useState, useMemo } from 'react'
-import { motion } from 'framer-motion'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { Link } from 'react-router-dom'
 import {
-  BarChart, Bar, LineChart, Line, AreaChart, Area,
-  PieChart as RechartsPieChart, Pie, Cell,
-  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend
-} from 'recharts'
-import {
-  BarChart3, TrendingUp, Users, Database, Activity,
-  Sparkles, Plus, Trash2, Loader2, Pin, PieChart,
-  Table2, Columns, Hash, RefreshCw
+  TrendingUp,
+  TrendingDown,
+  Minus,
+  Filter,
+  RotateCcw,
+  Download,
+  FileText,
+  Image as ImageIcon,
+  FileSpreadsheet,
+  RefreshCw,
+  Calendar,
+  Pin,
+  Pencil,
+  Trash2,
+  ChevronLeft,
+  ChevronRight,
+  Check,
+  X,
+  Database,
+  AlertCircle,
+  Loader2
 } from 'lucide-react'
-import { apiPost } from '../../../shared/lib/apiClient'
-import { loadAnalysis, saveAnalysis, DATASETS, isCustomDatasetKey } from '../../../shared/lib/analysisState'
+import { apiGet, apiPost, buildApiUrl, buildApiHeaders } from '../../../shared/lib/apiClient'
+import { loadAnalysis } from '../../../shared/lib/analysisState'
+import { useBusinessFilters } from '../context/BusinessFilterContext'
+import BusinessChartRenderer, { formatChartValue } from '../components/BusinessChartRenderer'
+import { exportChartToCsv, exportChartToPng, exportExecutivePdf } from '../utils/exportUtils'
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
+const DATE_PRESETS = [
+  { value: 'all', label: 'All Dates' },
+  { value: 'today', label: 'Today' },
+  { value: 'last_7_days', label: 'Last 7 Days' },
+  { value: 'last_30_days', label: 'Last 30 Days' },
+  { value: 'this_month', label: 'This Month' },
+  { value: 'last_month', label: 'Last Month' },
+  { value: 'this_quarter', label: 'This Quarter' },
+  { value: 'this_year', label: 'This Year' },
+  { value: 'latest_month', label: 'Latest Month in Data' },
+  { value: 'custom', label: 'Custom Range' }
+]
 
-const COLORS = ['rgb(var(--color-primary))', 'rgb(var(--color-secondary))', 'rgb(var(--color-accent))', '#f59e0b', '#10b981', '#6366f1', '#f97316', '#8b5cf6']
+const COMPARISON_MODES = [
+  { value: 'auto', label: 'Auto (MoM / YoY)' },
+  { value: 'mom', label: 'Month-over-Month (MoM)' },
+  { value: 'yoy', label: 'Year-over-Year (YoY)' },
+  { value: 'preceding', label: 'Preceding Period' }
+]
 
-function fmtNum(val) {
-  if (val == null || isNaN(+val)) return String(val ?? '0')
-  const n = Math.abs(+val)
-  if (n >= 1e9) return (+val / 1e9).toFixed(1) + 'B'
-  if (n >= 1e6) return (+val / 1e6).toFixed(1) + 'M'
-  if (n >= 1e4) return (+val / 1e3).toFixed(1) + 'K'
-  return Number((+val).toFixed(2)).toLocaleString()
-}
-
-function isNumericCol(colName, rows) {
-  if (!colName || !rows || rows.length === 0) return false
-  const vals = rows.map(r => r[colName]).filter(v => v != null && String(v).trim() !== '')
-  if (vals.length === 0) return false
-  const numericCount = vals.filter(v => {
-    if (typeof v === 'number') return !isNaN(v)
-    const clean = String(v).replace(/[^0-9.-]/g, '')
-    return clean !== '' && !isNaN(Number(clean))
-  }).length
-  return numericCount / vals.length > 0.55
-}
-
-function aggregateData(rows, xKey, yKey, agg = 'count') {
-  if (!rows || rows.length === 0 || !xKey) return []
-  const map = {}
-  rows.forEach(row => {
-    if (!row) return
-    const xRaw = row[xKey]
-    const xVal = (xRaw != null && String(xRaw).trim() !== '') ? String(xRaw).trim().slice(0, 28) : 'Unknown'
-    if (!map[xVal]) map[xVal] = { sum: 0, count: 0 }
-    map[xVal].count++
-    if (agg !== 'count' && yKey) {
-      const clean = String(row[yKey] ?? '').replace(/[^0-9.-]/g, '')
-      const num = parseFloat(clean)
-      if (!isNaN(num)) map[xVal].sum += num
-    }
-  })
-
-  const entries = Object.entries(map)
-  if (entries.length === 0) return []
-
-  return entries
-    .map(([name, { sum, count }]) => {
-      const val = agg === 'count' ? count : agg === 'avg' ? (count ? sum / count : 0) : sum
-      return {
-        name,
-        value: Math.round(val * 100) / 100
-      }
-    })
-    .sort((a, b) => b.value - a.value)
-}
-
-// ─── Chart Renderer ──────────────────────────────────────────────────────────
-
-function ChartRenderer({ chart }) {
-  const data = (chart.data || []).map(d => ({
-    name: String(d.name ?? ''),
-    value: isNaN(+d.value) ? 0 : +d.value
-  })).filter(d => d.name !== '')
-
-  const pieData = data.filter(d => d.value > 0)
-
-  const tooltipStyle = {
-    backgroundColor: 'rgb(var(--color-dark-900))',
-    borderRadius: '10px',
-    border: '1px solid rgb(var(--color-white) / 0.12)',
-    color: 'rgb(var(--color-white))'
-  }
-
-  if (chart.type === 'pie') {
+function ComparisonBadge({ cmp }) {
+  if (!cmp) {
     return (
-      <ResponsiveContainer width="100%" height={290}>
-        <RechartsPieChart>
-          <Pie
-            data={pieData.length > 0 ? pieData : [{ name: 'No data', value: 1 }]}
-            cx="50%" cy="45%"
-            innerRadius={52} outerRadius={88}
-            paddingAngle={2} dataKey="value" nameKey="name"
-            label={({ name, percent }) => (percent && percent > 0.06) ? `${name} (${(percent * 100).toFixed(0)}%)` : ''}
-            labelLine={false}
-          >
-            {(pieData.length > 0 ? pieData : [{ name: 'No data', value: 1 }]).map((_, i) => (
-              <Cell key={i} fill={COLORS[i % COLORS.length]} />
-            ))}
-          </Pie>
-          <Tooltip contentStyle={tooltipStyle} formatter={v => [fmtNum(v), chart.yAxis || 'Value']} />
-          <Legend verticalAlign="bottom" height={32} />
-        </RechartsPieChart>
-      </ResponsiveContainer>
+      <span className="inline-flex items-center gap-1 text-[11px] text-gray-500">
+        <Minus className="w-3 h-3" /> No comparison data available
+      </span>
     )
   }
 
-  if (chart.type === 'line') {
-    return (
-      <ResponsiveContainer width="100%" height={290}>
-        <LineChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-white) / 0.07)" />
-          <XAxis dataKey="name" stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} />
-          <YAxis stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} tickFormatter={fmtNum} width={52} />
-          <Tooltip contentStyle={tooltipStyle} formatter={v => [fmtNum(v), chart.yAxis || 'Value']} />
-          <Line type="monotone" dataKey="value" stroke="rgb(var(--color-primary))" strokeWidth={2.5} dot={{ r: 3 }} activeDot={{ r: 7 }} />
-        </LineChart>
-      </ResponsiveContainer>
-    )
-  }
+  const toneClass =
+    cmp.direction === 'up'
+      ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+      : cmp.direction === 'down'
+      ? 'bg-red-500/15 text-red-500 border-red-500/30'
+      : 'bg-white/5 text-gray-400 border-white/10'
 
-  if (chart.type === 'area') {
-    return (
-      <ResponsiveContainer width="100%" height={290}>
-        <AreaChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-          <defs>
-            <linearGradient id={`ag-${chart.id}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="rgb(var(--color-accent))" stopOpacity={0.35} />
-              <stop offset="95%" stopColor="rgb(var(--color-accent))" stopOpacity={0} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-white) / 0.07)" />
-          <XAxis dataKey="name" stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} />
-          <YAxis stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} tickFormatter={fmtNum} width={52} />
-          <Tooltip contentStyle={tooltipStyle} formatter={v => [fmtNum(v), chart.yAxis || 'Value']} />
-          <Area type="monotone" dataKey="value" stroke="rgb(var(--color-accent))" strokeWidth={2.5} fill={`url(#ag-${chart.id})`} />
-        </AreaChart>
-      </ResponsiveContainer>
-    )
-  }
-
-  // Default: bar
-  return (
-    <ResponsiveContainer width="100%" height={290}>
-      <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-white) / 0.07)" />
-        <XAxis dataKey="name" stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} />
-        <YAxis stroke="rgb(var(--color-white) / 0.4)" tick={{ fontSize: 11 }} tickFormatter={fmtNum} width={52} />
-        <Tooltip contentStyle={tooltipStyle} formatter={v => [fmtNum(v), chart.yAxis || 'Value']} />
-        <Bar dataKey="value" radius={[5, 5, 0, 0]}>
-          {data.map((_, i) => <Cell key={`cell-${i}`} fill={COLORS[i % COLORS.length]} />)}
-        </Bar>
-      </BarChart>
-    </ResponsiveContainer>
-  )
-}
-
-import { evaluateChartReadiness } from '../../../shared/lib/contentReviewer'
-
-// ─── Auto chart generator (from sampleRows) ──────────────────────────────────
-
-function buildAutoCharts(allTables, fallbackSampleRows, availableColumns) {
-  const charts = []
-  
-  if (allTables.length > 1) {
-    const businessTables = [...allTables]
-      .filter(t => t.sampleRows && t.sampleRows.length > 0)
-      .sort((a, b) => {
-        const aScore = /order|sale|payment|revenue|invoice|customer|user/i.test(a.name) ? 1000 : 0
-        const bScore = /order|sale|payment|revenue|invoice|customer|user/i.test(b.name) ? 1000 : 0
-        return (bScore + (b.records || 0)) - (aScore + (a.records || 0))
-      })
-      .slice(0, 5) // Top 5 tables
-
-    businessTables.forEach(t => {
-      const rows = t.sampleRows
-      const cols = Object.keys(rows[0] || {})
-      const numCols = cols.filter(c => isNumericCol(c, rows) && !/(^id$|_id$)/i.test(c))
-      const catCols = cols.filter(c => !numCols.includes(c) && !/(^id$|_id$)/i.test(c))
-      const dateCols = cols.filter(c => /year|date|time|month|day|created|updated/i.test(c))
-      const avgCols = numCols.filter(c => /age|score|rating|percent/i.test(c))
-      
-      dateCols.forEach(dateCol => {
-        numCols.forEach(yCol => {
-          const data = aggregateData(rows, dateCol, yCol, 'sum').slice(0, 12).sort((a, b) => String(a.name).localeCompare(String(b.name)))
-          if (data.length > 0) {
-            charts.push({
-              id: `sugg-trend-${t.name}-${dateCol}-${yCol}`,
-              title: `${t.name}: ${yCol.replace(/_/g, ' ')} Over Time`,
-              type: /amount|revenue|total/i.test(yCol) ? 'area' : 'line', xAxis: dateCol, yAxis: yCol,
-              isAutoGenerated: true, data
-            })
-          }
-        })
-      })
-
-      catCols.forEach(xCol => {
-        numCols.forEach(yCol => {
-          const data = aggregateData(rows, xCol, yCol, 'sum').slice(0, 8)
-          if (data.length > 0) {
-            charts.push({
-              id: `sugg-cat-${t.name}-${xCol}-${yCol}`,
-              title: `${t.name}: ${yCol.replace(/_/g, ' ')} by ${xCol.replace(/_/g, ' ')}`,
-              type: data.length <= 5 ? 'pie' : 'bar', xAxis: xCol, yAxis: yCol,
-              isAutoGenerated: true, data
-            })
-          }
-        })
-
-        avgCols.forEach(yCol => {
-          const data = aggregateData(rows, xCol, yCol, 'avg').slice(0, 8)
-          if (data.length > 0) {
-            charts.push({
-              id: `sugg-avg-${t.name}-${xCol}-${yCol}`,
-              title: `${t.name}: Avg ${yCol.replace(/_/g, ' ')} by ${xCol.replace(/_/g, ' ')}`,
-              type: data.length <= 5 ? 'pie' : 'bar', xAxis: xCol, yAxis: yCol,
-              isAutoGenerated: true, data
-            })
-          }
-        })
-        
-        const dataCount = aggregateData(rows, xCol, null, 'count').slice(0, 6)
-        if (dataCount.length > 0) {
-          charts.push({
-            id: `sugg-count-${t.name}-${xCol}`,
-            title: `${t.name}: Breakdown by ${xCol.replace(/_/g, ' ')}`,
-            type: 'pie', xAxis: xCol, yAxis: 'count',
-            isAutoGenerated: true, data: dataCount
-          })
-        }
-      })
-    })
-    
-    return charts
-  }
-
-  // Fallback for CSV (single table) logic
-  const sampleRows = fallbackSampleRows || []
-  if (sampleRows.length === 0) return charts
-
-  const cols = Object.keys(sampleRows[0] || {})
-  const numCols = cols.filter(c => isNumericCol(c, sampleRows) && !/(^id$|_id$)/i.test(c))
-  const catCols = cols.filter(c => !numCols.includes(c) && !/(^id$|_id$)/i.test(c))
-  const dateCols = cols.filter(c => /year|date|time|month|day|created|updated/i.test(c))
-  const avgCols = numCols.filter(c => /age|score|rating|percent/i.test(c))
-  
-  dateCols.forEach(dateCol => {
-    numCols.forEach(yCol => {
-      const data = aggregateData(sampleRows, dateCol, yCol, 'sum').slice(0, 12).sort((a, b) => String(a.name).localeCompare(String(b.name)))
-      if (data.length > 0) {
-        charts.push({
-          id: `sugg-trend-${dateCol}-${yCol}`,
-          title: `${yCol.replace(/_/g, ' ')} Over Time (${dateCol})`,
-          type: /amount|revenue|total/i.test(yCol) ? 'area' : 'line', xAxis: dateCol, yAxis: yCol,
-          isAutoGenerated: true, data
-        })
-      }
-    })
-  })
-
-  catCols.forEach(xCol => {
-    numCols.forEach(yCol => {
-      const data = aggregateData(sampleRows, xCol, yCol, 'sum').slice(0, 8)
-      if (data.length > 0) {
-        charts.push({
-          id: `sugg-cat-${xCol}-${yCol}`,
-          title: `${yCol.replace(/_/g, ' ')} by ${xCol.replace(/_/g, ' ')}`,
-          type: data.length <= 5 ? 'pie' : 'bar', xAxis: xCol, yAxis: yCol,
-          isAutoGenerated: true, data
-        })
-      }
-    })
-
-    avgCols.forEach(yCol => {
-      const data = aggregateData(sampleRows, xCol, yCol, 'avg').slice(0, 8)
-      if (data.length > 0) {
-        charts.push({
-          id: `sugg-avg-${xCol}-${yCol}`,
-          title: `Avg ${yCol.replace(/_/g, ' ')} by ${xCol.replace(/_/g, ' ')}`,
-          type: data.length <= 5 ? 'pie' : 'bar', xAxis: xCol, yAxis: yCol,
-          isAutoGenerated: true, data
-        })
-      }
-    })
-    
-    const dataCount = aggregateData(sampleRows, xCol, null, 'count').slice(0, 6)
-    if (dataCount.length > 0) {
-      charts.push({
-        id: `sugg-count-${xCol}`,
-        title: `Distribution of ${xCol.replace(/_/g, ' ')}`,
-        type: 'pie', xAxis: xCol, yAxis: 'count',
-        isAutoGenerated: true, data: dataCount
-      })
-    }
-  })
-
-  return charts
-}
-
-// Build static charts from demo dataset businessMetrics
-function buildDemoCharts(businessMetrics) {
-  const charts = []
-  if (!businessMetrics) return charts
-  if (businessMetrics.monthlyRevenue?.length > 0) {
-    const firstItem = businessMetrics.monthlyRevenue[0]
-    const valueKey = 'revenue' in firstItem ? 'revenue' : 'admissions' in firstItem ? 'admissions' : Object.keys(firstItem).find(k => k !== 'month') || 'value'
-    charts.push({
-      id: 'demo-revenue', type: 'line', isAutoGenerated: true,
-      title: valueKey.charAt(0).toUpperCase() + valueKey.slice(1).replace(/_/g, ' ') + ' Trend (Monthly)',
-      data: businessMetrics.monthlyRevenue.map(d => ({ name: d.month, value: d[valueKey] || 0 }))
-    })
-  }
-  if (businessMetrics.userGrowth?.length > 0) {
-    const firstItem = businessMetrics.userGrowth[0]
-    const valueKey = Object.keys(firstItem).find(k => k !== 'month') || 'users'
-    charts.push({
-      id: 'demo-users', type: 'area', isAutoGenerated: true,
-      title: valueKey.charAt(0).toUpperCase() + valueKey.slice(1).replace(/_/g, ' ') + ' Growth',
-      data: businessMetrics.userGrowth.map(d => ({ name: d.month, value: d[valueKey] || 0 }))
-    })
-  }
-  if (businessMetrics.salesByCategory?.length > 0) {
-    charts.push({
-      id: 'demo-cat', type: 'pie', isAutoGenerated: true,
-      title: 'Distribution by Category',
-      data: businessMetrics.salesByCategory.map(d => ({ name: d.name, value: d.value || 0 }))
-    })
-  }
-  return charts
-}
-
-// ─── Main Component ───────────────────────────────────────────────────────────
-
-export default function BusinessIntel() {
-  const [analysis, setAnalysisState] = useState(() => loadAnalysis())
-  const [errorMsg, setErrorMsg] = useState(null)
-  const [suggFilter, setSuggFilter] = useState('all')
-
-  const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
-  const isCustom = isCustomDatasetKey(currentDatasetKey)
-  const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
-
-  const dynamicCharts = useMemo(() => analysis.dynamicCharts || analysis.customData?.dynamicCharts || [], [analysis])
-  const hasDynamic = dynamicCharts.length > 0
-
-  // All tables + rows
-  const allTables = useMemo(() =>
-    analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [],
-    [analysis, datasetMeta])
-
-  const sampleRows = useMemo(() => {
-    if (allTables.length > 0) {
-      const tablesWithRows = allTables.filter(t => t.sampleRows && t.sampleRows.length > 0)
-      if (tablesWithRows.length > 0) {
-        // Pick the largest table's rows to ensure a uniform schema for charting
-        const largest = [...tablesWithRows].sort((a, b) => (b.records || 0) - (a.records || 0))[0]
-        return largest.sampleRows
-      }
-    }
-    return analysis.customData?.sampleRows || []
-  }, [allTables, analysis])
-
-  // All unique column names across all tables
-  const availableColumns = useMemo(() => {
-    const fromSchema = allTables.flatMap(t => (t.columns || []).map(c => typeof c === 'string' ? c : c.name))
-    const fromRows = sampleRows.length > 0 ? Object.keys(sampleRows[0]) : []
-    const all = [...new Set([...fromSchema, ...fromRows])].filter(Boolean)
-    return all
-  }, [allTables, sampleRows])
-
-  // Column schema with type info for smart axis picking
-  const columnSchema = useMemo(() =>
-    allTables.flatMap(t => (t.columns || []).map(c =>
-      typeof c === 'string' ? { name: c } : { name: c.name, type: c.type, pk: c.pk, fk: c.fk }
-    )).filter((c, i, a) => a.findIndex(x => x.name === c.name) === i),
-    [allTables])
-
-  // Auto-generated charts for custom uploads
-  const autoCharts = useMemo(() => {
-    if (!isCustom) return [];
-    const generated = buildAutoCharts(allTables, sampleRows, availableColumns);
-    return generated.map(chart => {
-      const review = evaluateChartReadiness(chart, availableColumns, sampleRows);
-      return { ...chart, review };
-    });
-  }, [isCustom, allTables, sampleRows, availableColumns])
-
-  // Static demo charts for built-in datasets
-  const demoCharts = useMemo(() =>
-    !isCustom ? buildDemoCharts(datasetMeta?.businessMetrics) : [],
-    [isCustom, datasetMeta])
-
-  // What to render: only explicitly pinned/dynamic charts
-  const chartsToRender = dynamicCharts
-
-  // Unpinned suggestions to display as clickable buttons
-  const suggestedCharts = useMemo(() => {
-    const source = isCustom ? autoCharts : demoCharts
-    return source.filter(sugg => !dynamicCharts.some(pinned => pinned.id === sugg.id))
-  }, [isCustom, autoCharts, demoCharts, dynamicCharts])
-
-  const filteredSuggestions = useMemo(() => {
-    if (suggFilter === 'all') return suggestedCharts
-    return suggestedCharts.filter(s => s.type === suggFilter)
-  }, [suggestedCharts, suggFilter])
-
-  // KPIs
-  const autoKpis = useMemo(() => {
-    if (!isCustom) return []
-    return [
-      { title: 'Tables', value: allTables.length, icon: Table2, color: 'primary' },
-      { title: 'Total Columns', value: allTables.reduce((a, t) => a + (t.columns?.length || 0), 0), icon: Columns, color: 'secondary' },
-      { title: 'Sample Rows', value: sampleRows.length.toLocaleString(), icon: Hash, color: 'accent' },
-      { title: 'Relationships', value: analysis.relationships?.length || analysis.metrics?.relationships || 0, icon: Database, color: 'primary' },
-    ]
-  }, [isCustom, allTables, sampleRows, analysis])
-
-  const kpisToShow = useMemo(() => {
-    const dyn = analysis.dynamicKpis || analysis.customData?.dynamicKpis || []
-    if (dyn.length > 0) return dyn
-    if (isCustom) return autoKpis
-    return [
-      { title: 'Tables', value: allTables.length || datasetMeta?.tablesCount || 0, icon: Table2, color: 'primary' },
-      { title: 'Records', value: fmtNum(analysis.metrics?.totalRecords || datasetMeta?.totalRecords || sampleRows.length), icon: Users, color: 'secondary' },
-      { title: 'Relationships', value: analysis.relationships?.length || analysis.metrics?.relationships || 0, icon: Database, color: 'accent' },
-      { title: 'Quality Score', value: `${analysis.metrics?.quality ?? datasetMeta?.qualityScore ?? 100}%`, icon: Activity, color: 'primary' },
-    ]
-  }, [analysis, isCustom, autoKpis])
-
-  // Persist chart updates
-  const updateChartsState = (newCharts) => {
-    const updated = {
-      ...analysis, dynamicCharts: newCharts,
-      customData: { ...(analysis.customData || {}), dynamicCharts: newCharts }
-    }
-    setAnalysisState(updated)
-    saveAnalysis(updated)
-  }
-
-  const handlePinSuggestion = (suggestion) => {
-    const newChart = {
-      ...suggestion,
-      id: `pinned-${suggestion.id}-${Date.now()}`,
-      isCustomPin: true
-    }
-    updateChartsState([newChart, ...dynamicCharts])
-  }
-
-  const handleDeleteChart = (id) => updateChartsState(dynamicCharts.filter(c => c.id !== id))
-  const handleResetCharts = () => updateChartsState([])
-
-  const containerVariants = { hidden: { opacity: 0 }, visible: { opacity: 1, transition: { staggerChildren: 0.08 } } }
-  const itemVariants = { hidden: { opacity: 0, y: 20 }, visible: { opacity: 1, y: 0 } }
+  const Icon = cmp.direction === 'up' ? TrendingUp : cmp.direction === 'down' ? TrendingDown : Minus
 
   return (
-    <div className="p-8 pb-20 max-w-7xl mx-auto w-full">
-      <motion.div variants={containerVariants} initial="hidden" animate="visible">
-
-        {/* Header */}
-        <motion.div variants={itemVariants} className="mb-8 flex items-center justify-between flex-wrap gap-4">
-          <div>
-            <h1 className="text-3xl font-bold mb-1">Business Intelligence &amp; Analytics</h1>
-            <p className="text-gray-400 text-sm">
-              {isCustom
-                ? `Auto-generated insights for ${analysis.dataset || 'your uploaded database'} · ${allTables.length} tables · ${sampleRows.length} rows`
-                : 'Marketing, growth, and operational metrics derived from your data'}
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-          </div>
-        </motion.div>
-
-        {/* KPI Cards */}
-        <motion.div variants={itemVariants} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-          {kpisToShow.map((kpi, idx) => {
-            const Icon = kpi.icon || Activity
-            const clr = { primary: { bg: 'bg-primary/15', text: 'text-primary', border: 'border-primary/25' }, secondary: { bg: 'bg-secondary/15', text: 'text-secondary', border: 'border-secondary/25' }, accent: { bg: 'bg-accent/15', text: 'text-accent', border: 'border-accent/25' } }
-            const c = clr[kpi.color] || clr.primary
-            return (
-              <div key={idx} className={`glass-dark p-5 rounded-2xl border ${c.border}`}>
-                <div className="flex items-center gap-3 mb-2">
-                  <div className={`p-2.5 rounded-xl ${c.bg} ${c.text}`}><Icon className="w-5 h-5" /></div>
-                  <p className="text-[11px] text-gray-400 font-semibold uppercase tracking-wide leading-tight">{kpi.title}</p>
-                </div>
-                <p className="text-2xl font-bold text-white">{kpi.value}</p>
-              </div>
-            )
-          })}
-        </motion.div>
-
-        {/* AI Suggested Views */}
-        {suggestedCharts.length > 0 && (
-          <motion.div variants={itemVariants} className="mb-8 p-5 glass-dark border border-white/10 rounded-2xl">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
-              <h2 className="text-sm font-bold flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-primary" />
-                AI Suggested Views
-              </h2>
-              <div className="flex bg-dark-800 p-1 rounded-lg border border-white/10 shrink-0 overflow-x-auto hide-scrollbar">
-                {['all', 'bar', 'line', 'pie', 'area'].map(f => (
-                  <button key={f} onClick={() => setSuggFilter(f)}
-                    className={`px-3 py-1.5 text-[10px] font-semibold uppercase rounded-md transition-all whitespace-nowrap ${suggFilter === f ? 'bg-primary text-white' : 'text-gray-400 hover:text-white'}`}>
-                    {f}
-                  </button>
-                ))}
-              </div>
-            </div>
-            
-            <div className="flex flex-wrap gap-2 max-h-[160px] overflow-y-auto pr-2 custom-scrollbar">
-              {filteredSuggestions.map(sugg => {
-                const isRejected = sugg.review && sugg.review.status === 'rejected';
-                const statusTitle = sugg.review 
-                  ? (isRejected ? '⚠ Not Ready\n' + sugg.review.issues.join('\n') : '✓ Ready') 
-                  : '';
-                
-                return (
-                  <button 
-                    key={sugg.id} 
-                    onClick={() => !isRejected && handlePinSuggestion(sugg)}
-                    disabled={isRejected}
-                    title={statusTitle}
-                    className={`px-3 py-1.5 rounded-full border border-white/10 text-xs font-semibold transition-all flex items-center gap-1.5 shrink-0 ${
-                      isRejected 
-                        ? 'bg-red-500/10 border-red-500/30 text-red-300/80 cursor-not-allowed' 
-                        : 'bg-dark-800 hover:border-primary hover:bg-primary/10 text-gray-300 hover:text-white'
-                    }`}
-                  >
-                    {!isRejected ? <span className="text-green-500 font-bold">✓</span> : <span className="text-red-400 font-bold">⚠</span>}
-                    {sugg.title}
-                  </button>
-                )
-              })}
-              {filteredSuggestions.length === 0 && (
-                <p className="text-xs text-gray-500 w-full text-center py-4">No suggestions found for this type.</p>
-              )}
-            </div>
-          </motion.div>
-        )}
-
-        {/* Dashboard Charts */}
-        {chartsToRender.length > 0 ? (
-          <motion.div variants={itemVariants} className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {chartsToRender.map((chart, idx) => (
-              <motion.div key={chart.id || idx} variants={itemVariants}
-                className={`glass-dark p-6 rounded-2xl border transition-all ${
-                  chart.isCustomPin
-                    ? 'border-primary/50 shadow-glow bg-primary/5 lg:col-span-2'
-                    : idx === 0 && chartsToRender.length > 1
-                      ? 'border-white/15 lg:col-span-2'
-                      : 'border-white/15'
-                }`}>
-                <div className="flex items-start justify-between mb-5">
-                  <div>
-                    <h2 className="text-sm font-bold flex items-center gap-2">
-                      {chart.isCustomPin
-                        ? <Pin className="w-4 h-4 text-primary fill-primary shrink-0" />
-                        : <BarChart3 className="w-4 h-4 text-primary shrink-0" />}
-                      {chart.title}
-                    </h2>
-                    <div className="flex items-center gap-2 mt-1">
-                      {chart.isCustomPin && <span className="badge badge-primary text-[10px]">Custom AI</span>}
-                      {chart.isAutoGenerated && <span className="badge badge-info text-[10px]">Auto</span>}
-                      <span className="text-[10px] text-gray-500 uppercase font-mono">{chart.type}</span>
-                    </div>
-                  </div>
-                  {chart.isCustomPin && (
-                    <button onClick={() => handleDeleteChart(chart.id)}
-                      className="p-1.5 rounded-lg text-gray-400 hover:text-red-400 hover:bg-red-500/10 transition-all shrink-0 ml-2">
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-                <ChartRenderer chart={chart} />
-              </motion.div>
-            ))}
-          </motion.div>
-        ) : (
-          <motion.div variants={itemVariants} className="glass-dark p-12 rounded-2xl border border-white/10 text-center">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-r from-primary to-secondary flex items-center justify-center mx-auto mb-4">
-              <BarChart3 className="w-7 h-7 text-white" />
-            </div>
-            <h3 className="text-xl font-bold mb-2">No Charts Yet</h3>
-            <p className="text-gray-400 text-sm max-w-sm mx-auto mb-6">
-              {isCustom
-                ? 'Use the AI Chart Studio above to generate visualizations from your database schema.'
-                : 'Generate a chart using the AI prompt or manual builder above.'}
-            </p>
-          </motion.div>
-        )}
-
-        {/* SQL schema overview */}
-        {isCustom && allTables.length > 1 && (
-          <motion.div variants={itemVariants} className="mt-8 glass-dark p-6 rounded-2xl border border-white/10">
-            <h2 className="text-base font-bold mb-4 flex items-center gap-2">
-              <Database className="w-4 h-4 text-secondary" /> Schema Overview
-            </h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
-              {allTables.map((t, i) => (
-                <div key={i} className="bg-dark-800/60 border border-white/10 rounded-xl p-3 hover:border-primary/30 transition-colors">
-                  <p className="font-semibold text-white text-xs truncate">{t.name}</p>
-                  <p className="text-[10px] text-gray-500 mt-0.5">{t.columns?.length || 0} cols</p>
-                </div>
-              ))}
-            </div>
-          </motion.div>
-        )}
-
-      </motion.div>
+    <div className="space-y-1">
+      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${toneClass}`}>
+        <Icon className="w-3 h-3" />
+        {cmp.label}
+      </span>
+      {cmp.previousValue !== null && cmp.previousValue !== undefined && (
+        <div className="text-[10px] text-gray-400">
+          Prev: {Number(cmp.previousValue).toLocaleString('en-US', { maximumFractionDigits: 2 })}
+          {cmp.absoluteChange !== null && (
+            <span className="ml-1.5">
+              ({cmp.absoluteChange >= 0 ? '+' : ''}
+              {Number(cmp.absoluteChange).toLocaleString('en-US', { maximumFractionDigits: 2 })})
+            </span>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
-// ─── Client-side chart builder (runs when backend is offline/unavailable) ────
+export default function BusinessIntel() {
+  const analysis = useMemo(() => loadAnalysis(), [])
+  const {
+    filters,
+    activeConnectionId,
+    activeSourceId,
+    selectedSourceIds,
+    setSingleActiveSource,
+    catalogSources,
+    updateFilters,
+    toggleDimensionValue,
+    setDimensionValues,
+    resetFilters,
+    hasActiveFilters
+  } = useBusinessFilters()
 
-function buildChartClientSide(payload, sampleRows, allTables, availableColumns, columnSchema) {
-  let xKey = payload.xAxis
-  let yKey = payload.yAxis
-  const agg = (payload.aggregation === 'auto' || !payload.aggregation) ? 'count' : payload.aggregation
+  const [dashboard, setDashboard] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
 
-  // Restrict matching strictly to valid columns present in the sampled rows, ignoring ID columns
-  const validCols = (sampleRows.length > 0 ? Object.keys(sampleRows[0]) : availableColumns).filter(c => !/(^id$|_id$)/i.test(c))
+  // Pinned chart editing state
+  const [editingPinId, setEditingPinId] = useState(null)
+  const [editingTitle, setEditingTitle] = useState('')
+  const [refreshingPinId, setRefreshingPinId] = useState(null)
 
-  // Match prompt words to column names
-  if (payload.prompt && !xKey) {
-    const lp = payload.prompt.toLowerCase()
-    const matched = validCols.filter(c =>
-      lp.includes(c.toLowerCase()) || lp.includes(c.toLowerCase().replace(/_/g, ' '))
-    )
-    if (matched.length >= 2) {
-      const dateCol = matched.find(c => /year|date|time|month/i.test(c))
-      const numCol = matched.find(c => isNumericCol(c, sampleRows))
-      xKey = dateCol || matched[0]
-      yKey = numCol || matched.find(c => c !== xKey)
-    } else if (matched.length === 1) {
-      xKey = matched[0]
+  // Export state
+  const [exportStatus, setExportStatus] = useState(null) // { type: 'success' | 'error', text }
+  const [isExportingPdf, setIsExportingPdf] = useState(false)
+  const [exportingChartId, setExportingChartId] = useState(null)
+  const chartNodeRefs = useRef({}) // { [chartId]: { element, title } }
+
+  const registerChartRef = useCallback((id, title) => (el) => {
+    if (el) {
+      chartNodeRefs.current[id] = { element: el, title }
+    } else {
+      delete chartNodeRefs.current[id]
+    }
+  }, [])
+
+  const fetchDashboard = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const resp = await apiPost(
+        '/api/business/dashboard/query',
+        {
+          tableName: filters.tableName || undefined,
+          sourceId: activeSourceId || undefined,
+          sourceIds: selectedSourceIds,
+          connectionId: activeConnectionId || analysis.dbConfig?.connectionId || undefined,
+          dbConfig: analysis.dbConfig || undefined,
+          filters: {
+            dateColumn: filters.dateColumn || undefined,
+            preset: filters.preset || 'all',
+            startDate: filters.startDate || undefined,
+            endDate: filters.endDate || undefined,
+            comparisonMode: filters.comparisonMode || 'auto',
+            dimensions: filters.dimensions || {}
+          }
+        },
+        { timeout: 45000 }
+      )
+      setDashboard(resp.data)
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Failed to query dashboard data.')
+    } finally {
+      setLoading(false)
+    }
+  }, [filters, activeSourceId, selectedSourceIds, activeConnectionId, analysis.dbConfig])
+
+  useEffect(() => {
+    fetchDashboard()
+  }, [fetchDashboard])
+
+  // ─── Pinned Charts Actions ────────────────────────────────────────────────
+
+  const handleRenamePin = async (pinId) => {
+    if (!editingTitle.trim()) return
+    try {
+      const headers = buildApiHeaders()
+      const resp = await fetch(buildApiUrl(`/api/business/pinned-charts/${pinId}`), {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ title: editingTitle.trim() })
+      })
+      if (!resp.ok) throw new Error('Rename failed')
+      setEditingPinId(null)
+      await fetchDashboard()
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message })
     }
   }
 
-  // Smart column defaults from schema types / row data
-  if (!xKey) {
-    const catCol = validCols.find(c => !c.toLowerCase().endsWith('_id') && c.toLowerCase() !== 'id' && !isNumericCol(c, sampleRows))
-    xKey = catCol || validCols[0] || 'name'
-  }
-  if (!yKey) {
-    const numCol = validCols.find(c => c !== xKey && isNumericCol(c, sampleRows))
-    yKey = numCol || null
-  }
-
-  let data = []
-
-  if (sampleRows.length > 0) {
-    data = aggregateData(sampleRows, xKey, yKey, agg).slice(0, 12)
+  const handleRefreshPin = async (pinId) => {
+    setRefreshingPinId(pinId)
+    try {
+      await apiPost(`/api/business/pinned-charts/${pinId}/refresh`, {
+        connectionId: activeConnectionId || undefined
+      })
+      await fetchDashboard()
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.response?.data?.error || err.message })
+    } finally {
+      setRefreshingPinId(null)
+    }
   }
 
-  // Schema-only fallback: columns-per-table
-  if (data.length === 0 && allTables.length > 0) {
-    data = allTables.map(t => ({ name: t.name, value: t.columns?.length || 0 })).filter(d => d.value > 0).slice(0, 12)
-    xKey = 'table'
-    yKey = 'columns'
+  const handleDeletePin = async (pinId) => {
+    try {
+      const headers = buildApiHeaders()
+      const resp = await fetch(buildApiUrl(`/api/business/pinned-charts/${pinId}`), {
+        method: 'DELETE',
+        headers
+      })
+      if (!resp.ok) throw new Error('Delete failed')
+      await fetchDashboard()
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message })
+    }
   }
 
-  // Determine chart type
-  let type = payload.chartType && payload.chartType !== 'auto' ? payload.chartType : null
-  if (!type) {
-    const lp = (payload.prompt || '').toLowerCase()
-    const lx = (xKey || '').toLowerCase()
-    if (/year|date|time|month/.test(lx) || /trend|over time|timeline/.test(lp)) type = 'line'
-    else if (/share|pie|distribut|percent|breakdown/.test(lp) || (data.length >= 2 && data.length <= 6)) type = 'pie'
-    else if (/growth|cumulative|area/.test(lp)) type = 'area'
-    else type = 'bar'
+  const handleMovePin = async (index, direction) => {
+    const pinned = dashboard?.pinnedCharts || []
+    const targetIdx = index + direction
+    if (targetIdx < 0 || targetIdx >= pinned.length) return
+    const nextOrder = pinned.map((p) => p.id)
+    const tmp = nextOrder[index]
+    nextOrder[index] = nextOrder[targetIdx]
+    nextOrder[targetIdx] = tmp
+
+    try {
+      await apiPost('/api/business/pinned-charts/reorder', { orderedIds: nextOrder })
+      await fetchDashboard()
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message })
+    }
   }
 
-  if (type === 'pie' && data.length > 6) {
-    const top5 = data.slice(0, 5)
-    const other = data.slice(5).reduce((s, d) => s + d.value, 0)
-    data = [...top5, { name: 'Other', value: Math.round(other * 100) / 100 }]
+  // ─── Export Handlers ──────────────────────────────────────────────────────
+
+  const handleExportCsv = async (chart) => {
+    try {
+      const filename = exportChartToCsv({
+        title: chart.title,
+        data: chart.data,
+        xKey: chart.xKey,
+        series: chart.series
+      })
+      setExportStatus({ type: 'success', text: `Exported ${filename}` })
+      apiPost('/api/business/exports/log', { exportType: 'csv', targetName: filename, filters }).catch(() => {})
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message })
+    }
   }
 
-  const title = payload.prompt
-    ? payload.prompt.charAt(0).toUpperCase() + payload.prompt.slice(1)
-    : `${(yKey || 'Count').replace(/_/g, ' ')} by ${(xKey || 'Category').replace(/_/g, ' ')}`
-
-  return {
-    id: `custom-${Date.now()}`,
-    title, type, xAxis: xKey, yAxis: yKey,
-    aggregation: agg, isCustomPin: true,
-    data: data.length > 0 ? data : [{ name: 'No data', value: 1 }]
+  const handleExportPng = async (chartId, title) => {
+    if (exportingChartId) return
+    setExportingChartId(chartId)
+    try {
+      const entry = chartNodeRefs.current[chartId]
+      const filename = await exportChartToPng({ element: entry?.element, title })
+      setExportStatus({ type: 'success', text: `Downloaded chart image ${filename}` })
+      apiPost('/api/business/exports/log', { exportType: 'png', targetName: filename, filters }).catch(() => {})
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message })
+    } finally {
+      setExportingChartId(null)
+    }
   }
+
+  const handleExportPdf = async () => {
+    if (isExportingPdf) return
+    setIsExportingPdf(true)
+    setExportStatus(null)
+    try {
+      const orderedChartNodes = []
+      for (const c of dashboard?.charts || []) {
+        const refEntry = chartNodeRefs.current[c.id]
+        if (refEntry?.element) orderedChartNodes.push(refEntry)
+      }
+      for (const p of dashboard?.pinnedCharts || []) {
+        const refEntry = chartNodeRefs.current[p.id]
+        if (refEntry?.element) orderedChartNodes.push({ ...refEntry, title: `Pinned: ${p.title}` })
+      }
+
+      const filename = await exportExecutivePdf({
+        workspaceName: 'DBSense Business Intelligence',
+        datasetName: analysis.dataset || dashboard?.activeTable || 'Active Business Dataset',
+        periodLabel: dashboard?.resolvedFilters?.periodLabel || 'All Available Dates',
+        activeFilters: filters,
+        kpis: dashboard?.kpis || [],
+        chartNodes: orderedChartNodes,
+        insights: analysis.insights || [],
+        sourceLabel: dashboard?.source?.connectionName || dashboard?.source?.dialect || 'Workspace SQLite'
+      })
+      setExportStatus({ type: 'success', text: `Generated Executive PDF Report: ${filename}` })
+      apiPost('/api/business/exports/log', { exportType: 'pdf', targetName: filename, filters }).catch(() => {})
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.message || 'PDF generation failed.' })
+    } finally {
+      setIsExportingPdf(false)
+    }
+  }
+
+  const schemaMeta = dashboard?.schemaMeta || { dateColumns: [], filterDimensions: [], datasetBounds: {} }
+  const kpis = dashboard?.kpis || []
+  const charts = dashboard?.charts || []
+  const pinnedCharts = dashboard?.pinnedCharts || []
+
+  return (
+    <div className="p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      {/* Header + Executive Export CTA */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/10 pb-5">
+        <div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+            <span className="text-primary font-bold uppercase tracking-wider">DBSense Business BI</span>
+            {dashboard?.source?.dialect && (
+              <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-gray-300 flex items-center gap-1">
+                <Database className="w-3 h-3 text-sky-400" />
+                {dashboard.source.sourceName || dashboard.source.connectionName || dashboard.source.dialect}
+              </span>
+            )}
+            {catalogSources.filter((s) => s.connection_status === 'connected').length > 1 && (
+              <select
+                value={activeSourceId || ''}
+                onChange={(e) => setSingleActiveSource(e.target.value)}
+                className="bg-dark-900 border border-white/15 rounded px-2 py-0.5 text-xs text-white"
+              >
+                {catalogSources
+                  .filter((s) => s.connection_status === 'connected')
+                  .map((s) => (
+                    <option key={s.sourceId} value={s.sourceId}>
+                      Source: {s.sourceName} ({s.sourceType})
+                    </option>
+                  ))}
+              </select>
+            )}
+            {dashboard?.lastRefreshedAt && (
+              <span>• Last refreshed {new Date(dashboard.lastRefreshedAt).toLocaleTimeString()}</span>
+            )}
+          </div>
+          <h1 className="text-3xl font-black text-white mt-1">Executive Business Intelligence</h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            onClick={fetchDashboard}
+            disabled={loading}
+            className="button-secondary px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+          </button>
+          <button
+            onClick={handleExportPdf}
+            disabled={isExportingPdf || loading || (kpis.length === 0 && charts.length === 0 && pinnedCharts.length === 0)}
+            className="button-primary px-4 py-2 text-xs font-bold flex items-center gap-2 disabled:opacity-50"
+          >
+            {isExportingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
+            {isExportingPdf ? 'Building PDF...' : 'Download Executive Report (PDF)'}
+          </button>
+        </div>
+      </div>
+
+      {exportStatus && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+            exportStatus.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-red-500/10 border-red-500/30 text-red-300'
+          }`}
+        >
+          <span>{exportStatus.text}</span>
+          <button onClick={() => setExportStatus(null)} className="opacity-70 hover:opacity-100">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-start gap-3 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
+          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* Global Cross-Filter Bar */}
+      {!dashboard?.emptyDatabase && (
+        <div className="card p-4 border border-white/10 bg-dark-900/70 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
+              <Filter className="w-4 h-4 text-primary" /> Global Dashboard Filters
+              {schemaMeta.datasetBounds?.minDate && (
+                <span className="font-normal normal-case text-gray-400 ml-2">
+                  (Data spans {schemaMeta.datasetBounds.minDate} to {schemaMeta.datasetBounds.maxDate})
+                </span>
+              )}
+            </div>
+            <button
+              onClick={resetFilters}
+              disabled={!hasActiveFilters}
+              className="text-xs px-3 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 flex items-center gap-1.5 disabled:opacity-40"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset Filters
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {/* Table selector */}
+            {dashboard?.tables?.length > 1 && (
+              <div>
+                <label className="block text-[11px] text-gray-400 mb-1">Active Table</label>
+                <select
+                  value={filters.tableName || dashboard.activeTable || ''}
+                  onChange={(e) => updateFilters({ tableName: e.target.value, dateColumn: null, dimensions: {} })}
+                  className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+                >
+                  {dashboard.tables.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name} ({t.records} rows)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Date Column selector when date columns exist */}
+            {schemaMeta.dateColumns?.length > 0 && (
+              <div>
+                <label className="block text-[11px] text-gray-400 mb-1 flex items-center gap-1">
+                  <Calendar className="w-3 h-3" /> Date Field
+                </label>
+                <select
+                  value={filters.dateColumn || schemaMeta.selectedDateColumn || ''}
+                  onChange={(e) => updateFilters({ dateColumn: e.target.value })}
+                  className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+                >
+                  {schemaMeta.dateColumns.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Date Range Preset when a date column exists */}
+            {schemaMeta.dateColumns?.length > 0 && (
+              <div>
+                <label className="block text-[11px] text-gray-400 mb-1">Reporting Period</label>
+                <select
+                  value={filters.preset || 'all'}
+                  onChange={(e) => updateFilters({ preset: e.target.value })}
+                  className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+                >
+                  {DATE_PRESETS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Comparison Mode */}
+            {schemaMeta.dateColumns?.length > 0 && (
+              <div>
+                <label className="block text-[11px] text-gray-400 mb-1">Period Comparison</label>
+                <select
+                  value={filters.comparisonMode || 'auto'}
+                  onChange={(e) => updateFilters({ comparisonMode: e.target.value })}
+                  className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+                >
+                  {COMPARISON_MODES.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {/* Custom Date Range Pickers */}
+          {schemaMeta.dateColumns?.length > 0 && filters.preset === 'custom' && (
+            <div className="flex flex-wrap items-center gap-3 text-xs pt-1">
+              <div>
+                <label className="text-[11px] text-gray-400 mr-2">Start Date:</label>
+                <input
+                  type="date"
+                  value={filters.startDate || ''}
+                  onChange={(e) => updateFilters({ startDate: e.target.value })}
+                  className="bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-1.5 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-gray-400 mr-2">End Date:</label>
+                <input
+                  type="date"
+                  value={filters.endDate || ''}
+                  onChange={(e) => updateFilters({ endDate: e.target.value })}
+                  className="bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-1.5 text-white"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Dynamically Discovered Categorical Multi-Select Filters */}
+          {schemaMeta.filterDimensions?.length > 0 && (
+            <div className="pt-2 border-t border-white/10 space-y-2.5">
+              {schemaMeta.filterDimensions.map((dim) => {
+                const selected = filters.dimensions?.[dim.column] || []
+                return (
+                  <div key={dim.column} className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-semibold text-gray-400 mr-1.5 min-w-[90px]">
+                      {dim.label}:
+                    </span>
+                    <button
+                      onClick={() => setDimensionValues(dim.column, [])}
+                      className={`px-2.5 py-1 rounded-full border transition-all text-[11px] ${
+                        selected.length === 0
+                          ? 'bg-primary/20 border-primary/50 text-white font-semibold'
+                          : 'bg-dark-800/40 border-white/10 text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {dim.values.slice(0, 14).map((val) => {
+                      const active = selected.includes(val)
+                      return (
+                        <button
+                          key={val}
+                          onClick={() => toggleDimensionValue(dim.column, val)}
+                          className={`px-2.5 py-1 rounded-full border transition-all text-[11px] ${
+                            active
+                              ? 'bg-primary text-white border-primary font-semibold'
+                              : 'bg-dark-800/40 border-white/10 text-gray-300 hover:border-white/30'
+                          }`}
+                        >
+                          {val}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Empty DB State */}
+      {!loading && dashboard?.emptyDatabase && (
+        <div className="card p-10 text-center border border-white/10 bg-dark-900/70 space-y-4">
+          <Database className="w-10 h-10 text-primary mx-auto opacity-80" />
+          <h2 className="text-xl font-bold text-white">No Business Dataset Active in Workspace</h2>
+          <p className="text-sm text-gray-400 max-w-lg mx-auto">
+            Upload Excel, CSV, JSON, SQL, SQLite, or Parquet files, or connect PostgreSQL, MySQL, Snowflake, BigQuery, or DuckDB from the Main Page to power BI charts and KPIs.
+          </p>
+          <div className="flex justify-center gap-3 pt-2">
+            <Link to="/" className="button-primary px-5 py-2.5 text-sm font-bold">
+              Go to Main Page (Data Sources)
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {/* KPI Cards Grid with MoM / YoY Badges */}
+      {loading && kpis.length === 0 ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="card p-5 h-36 animate-pulse bg-dark-900/70 border border-white/10" />
+          ))}
+        </div>
+      ) : (
+        kpis.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {kpis.map((kpi) => (
+              <div key={kpi.id} className="card p-5 border border-white/10 bg-dark-900/70 flex flex-col justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-gray-400">{kpi.label}</div>
+                  <div className="text-2xl lg:text-3xl font-black text-white mt-1.5">
+                    {formatChartValue(kpi.value, kpi.format)}
+                  </div>
+                </div>
+
+                {kpi.primaryComparison ? (
+                  <ComparisonBadge cmp={kpi.primaryComparison} />
+                ) : (
+                  <div className="space-y-1.5">
+                    {kpi.momComparison && <ComparisonBadge cmp={kpi.momComparison} />}
+                    {kpi.yoyComparison && <ComparisonBadge cmp={kpi.yoyComparison} />}
+                    {!kpi.momComparison && !kpi.yoyComparison && (
+                      <span className="text-[11px] text-gray-500">No date comparison available</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )
+      )}
+
+      {/* Filtered BI Charts Grid */}
+      {charts.length > 0 && (
+        <div className="space-y-4">
+          <h2 className="text-lg font-bold text-white">Interactive Cross-Filtered Analytics</h2>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {charts.map((chart) => (
+              <div
+                key={chart.id}
+                ref={registerChartRef(chart.id, chart.title)}
+                className="card p-5 border border-white/10 bg-dark-900/70 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">{chart.title}</h3>
+                    <p className="text-[11px] text-gray-400">
+                      {dashboard?.resolvedFilters?.periodLabel || 'Filtered Database View'} • {chart.data?.length || 0} groups
+                    </p>
+                  </div>
+
+                  {/* Per-Chart Export Menu (excluded from PNG screenshot via data-export-ignore) */}
+                  <div data-export-ignore="true" className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() => handleExportPng(chart.id, chart.title)}
+                      disabled={exportingChartId === chart.id || !chart.data?.length}
+                      title="Download PNG"
+                      className="px-2 py-1 rounded bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-gray-300 flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <ImageIcon className="w-3 h-3" /> PNG
+                    </button>
+                    <button
+                      onClick={() => handleExportCsv(chart)}
+                      disabled={!chart.data?.length}
+                      title="Download CSV"
+                      className="px-2 py-1 rounded bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-gray-300 flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <FileSpreadsheet className="w-3 h-3" /> CSV
+                    </button>
+                  </div>
+                </div>
+
+                <BusinessChartRenderer chart={chart} height={270} loading={loading} />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Pinned Copilot Visualizations Section */}
+      <div className="space-y-4 pt-2">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <Pin className="w-4 h-4 text-primary" /> Pinned Copilot Visualizations ({pinnedCharts.length})
+            </h2>
+            <p className="text-xs text-gray-400">
+              Charts pinned from AI Data Assistant persist across refreshes and sessions.
+            </p>
+          </div>
+          <Link to="/rag-knowledge" className="button-secondary px-3 py-1.5 text-xs font-semibold">
+            + Ask Copilot &amp; Pin
+          </Link>
+        </div>
+
+        {pinnedCharts.length === 0 ? (
+          <div className="card p-6 border border-dashed border-white/15 bg-dark-900/50 text-center text-xs text-gray-400">
+            No pinned charts yet. Ask a visual question in{' '}
+            <Link to="/rag-knowledge" className="text-primary underline">
+              AI Data Assistant
+            </Link>{' '}
+            and click <strong>Pin to Dashboard</strong>.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {pinnedCharts.map((pin, idx) => (
+              <div
+                key={pin.id}
+                ref={registerChartRef(pin.id, pin.title)}
+                className="card p-5 border border-primary/25 bg-dark-900/70 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex-1 min-w-0">
+                    {editingPinId === pin.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          className="bg-dark-800/80 border border-primary/50 rounded px-2 py-1 text-xs text-white w-full"
+                        />
+                        <button onClick={() => handleRenamePin(pin.id)} className="p-1 text-emerald-400 hover:bg-white/10 rounded">
+                          <Check className="w-4 h-4" />
+                        </button>
+                        <button onClick={() => setEditingPinId(null)} className="p-1 text-gray-400 hover:bg-white/10 rounded">
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <h3 className="text-sm font-bold text-white truncate">{pin.title}</h3>
+                        <p className="text-[11px] text-gray-400">
+                          Pinned {pin.chartType} chart
+                          {pin.filtersApplied ? ' • Global filters applied' : ''}
+                        </p>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Management & Export Controls */}
+                  <div data-export-ignore="true" className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={() => handleMovePin(idx, -1)}
+                      disabled={idx === 0}
+                      title="Move earlier"
+                      className="p-1 rounded bg-white/5 hover:bg-white/15 text-gray-300 disabled:opacity-30"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => handleMovePin(idx, 1)}
+                      disabled={idx === pinnedCharts.length - 1}
+                      title="Move later"
+                      className="p-1 rounded bg-white/5 hover:bg-white/15 text-gray-300 disabled:opacity-30"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => handleRefreshPin(pin.id)}
+                      disabled={refreshingPinId === pin.id}
+                      title="Refresh chart from database"
+                      className="p-1 rounded bg-white/5 hover:bg-white/15 text-gray-300"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingPinId === pin.id ? 'animate-spin' : ''}`} />
+                    </button>
+                    <button
+                      onClick={() => {
+                        setEditingPinId(pin.id)
+                        setEditingTitle(pin.title)
+                      }}
+                      title="Rename chart"
+                      className="p-1 rounded bg-white/5 hover:bg-white/15 text-gray-300"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => handleExportPng(pin.id, pin.title)}
+                      title="Download PNG"
+                      className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/15 text-[10px] text-gray-300"
+                    >
+                      PNG
+                    </button>
+                    <button
+                      onClick={() => handleExportCsv(pin)}
+                      title="Download CSV"
+                      className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/15 text-[10px] text-gray-300"
+                    >
+                      CSV
+                    </button>
+                    <button
+                      onClick={() => handleDeletePin(pin.id)}
+                      title="Remove pinned chart"
+                      className="p-1 rounded bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <BusinessChartRenderer chart={pin} height={260} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
 }

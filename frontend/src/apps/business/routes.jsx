@@ -1,23 +1,75 @@
 import React from 'react'
-import { Route, Navigate } from 'react-router-dom'
+import { Route, Navigate, Outlet } from 'react-router-dom'
 import BusinessLayout from './components/BusinessLayout'
 import BusinessLanding from './pages/BusinessLanding'
 import BusinessIntel from './pages/BusinessIntel'
+import BusinessAnalytics from './pages/BusinessAnalytics'
+import BusinessSchemaQuality from './pages/BusinessSchemaQuality'
 import BusinessInsights from './pages/BusinessInsights'
 import BusinessCopilot from './pages/BusinessCopilot'
+import { BusinessFilterProvider } from './context/BusinessFilterContext'
 
-export { BUSINESS_NAV_LINKS } from './components/BusinessSidebar'
-export { BusinessLanding }
+function BusinessFilterOutlet() {
+  return (
+    <BusinessFilterProvider>
+      <Outlet />
+    </BusinessFilterProvider>
+  )
+}
 
 export function renderBusinessRoutes() {
   return (
     <>
-      <Route path="/" element={<BusinessLanding />} />
-      <Route path="/dashboard" element={<Navigate to="/business-intel" replace />} />
-      <Route path="/business-intel" element={<BusinessLayout><BusinessIntel /></BusinessLayout>} />
-      <Route path="/insights" element={<BusinessLayout><BusinessInsights /></BusinessLayout>} />
-      <Route path="/rag-knowledge" element={<BusinessLayout><BusinessCopilot /></BusinessLayout>} />
-      <Route path="*" element={<Navigate to="/business-intel" replace />} />
+      <Route element={<BusinessFilterOutlet />}>
+        {/* Main Page = Upload & Manage Data Sources (no workspace sidebar) */}
+        <Route path="/" element={<BusinessLanding />} />
+        <Route path="/upload" element={<Navigate to="/" replace />} />
+        <Route path="/data-sources" element={<Navigate to="/" replace />} />
+        <Route path="/dashboard" element={<Navigate to="/business-intel" replace />} />
+
+        {/* Business Intelligence Workspace = Analysis & Intelligence Only */}
+        <Route
+          path="/business-intel"
+          element={
+            <BusinessLayout>
+              <BusinessIntel />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/analytics"
+          element={
+            <BusinessLayout>
+              <BusinessAnalytics />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/schema-quality"
+          element={
+            <BusinessLayout>
+              <BusinessSchemaQuality />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/insights"
+          element={
+            <BusinessLayout>
+              <BusinessInsights />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/rag-knowledge"
+          element={
+            <BusinessLayout>
+              <BusinessCopilot />
+            </BusinessLayout>
+          }
+        />
+      </Route>
+      <Route path="*" element={<Navigate to="/" replace />} />
     </>
   )
 }

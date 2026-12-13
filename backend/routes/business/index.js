@@ -1,0 +1,16 @@
+import express from 'express'
+import ingestionRoutes from './ingestionRoutes.js'
+import copilotRoutes from './copilotRoutes.js'
+import dashboardRoutes from './dashboardRoutes.js'
+import trendMarketRoutes from './trendMarketRoutes.js'
+import analyticsRoutes from './analyticsRoutes.js'
+
+const router = express.Router()
+
+router.use('/', ingestionRoutes)
+router.use('/', copilotRoutes)
+router.use('/', dashboardRoutes)
+router.use('/', trendMarketRoutes)
+router.use('/', analyticsRoutes)
+
+export default router

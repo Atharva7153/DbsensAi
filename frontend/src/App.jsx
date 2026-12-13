@@ -30,8 +30,8 @@ export default function App() {
           <DebugMenu />
           <AnimatePresence mode="wait">
             <Routes>
-              {/* Shared Public Routes */}
-              <Route path="/upload" element={<Upload />} />
+              {/* Shared Public Routes (Business handles /upload inside renderBusinessRoutes) */}
+              {version !== APP_VERSIONS.BUSINESS && <Route path="/upload" element={<Upload />} />}
               <Route path="/processing" element={<Processing />} />
               <Route path="/architecture" element={<Architecture />} />
               <Route path="/team" element={<Team />} />

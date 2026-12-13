@@ -1,13 +1,18 @@
 import React from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { Database, LogOut, BarChart3, Sparkles, Brain } from 'lucide-react'
+import { Database, LogOut, BarChart3, Sparkles, Brain, ShieldCheck, ArrowLeftRight, TrendingUp } from 'lucide-react'
 import { clearAnalysis, loadAnalysis } from '../../../shared/lib/analysisState'
 import { motion } from 'framer-motion'
 
+/**
+ * Business Intelligence Workspace Navigation (Analysis-only — NO Upload or Data Sources items inside workspace).
+ */
 export const BUSINESS_NAV_LINKS = [
   { name: 'Business Intelligence', path: '/business-intel', icon: BarChart3 },
-  { name: 'Business Insights', path: '/insights', icon: Sparkles },
-  { name: 'AI Data Assistant', path: '/rag-knowledge', icon: Brain },
+  { name: 'Data Analytics & Forecast', path: '/analytics', icon: TrendingUp },
+  { name: 'Schema & Data Quality', path: '/schema-quality', icon: ShieldCheck },
+  { name: 'Trend & Market Insights', path: '/insights', icon: Sparkles },
+  { name: 'AI Data Assistant', path: '/rag-knowledge', icon: Brain }
 ]
 
 export default function BusinessSidebar() {
@@ -19,8 +24,18 @@ export default function BusinessSidebar() {
 
   const handleDisconnect = () => {
     clearAnalysis()
-    navigate('/upload')
+    navigate('/')
   }
+
+  const badgeText =
+    analysis.dbConfig?.sourceType ||
+    (analysis.datasetKey === 'Custom CSV'
+      ? 'CSV'
+      : analysis.datasetKey === 'SQL Dump'
+      ? 'SQL'
+      : analysis.datasetKey === 'Custom Upload'
+      ? 'DATA'
+      : 'DATA')
 
   return (
     <div className="w-64 h-screen fixed left-0 top-0 pt-16 bg-dark-950 border-r border-white/10 hidden lg:flex flex-col z-40">
@@ -32,20 +47,22 @@ export default function BusinessSidebar() {
             <Database className="w-4 h-4 text-green-400" />
           </div>
           <div className="overflow-hidden min-w-0 flex-1">
-            <p className="font-semibold text-sm text-white truncate" title={analysis.dataset}>{analysis.dataset || 'Unknown DB'}</p>
+            <p className="font-semibold text-sm text-white truncate" title={analysis.dataset}>
+              {analysis.dataset || 'Active Dataset'}
+            </p>
             <div className="flex items-center justify-between mt-0.5">
               <p className="text-xs text-green-400 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse"></span> Connected
               </p>
               <span className="text-[10px] uppercase font-bold text-gray-500 bg-white/5 px-1.5 py-0.5 rounded">
-                {analysis.datasetKey === 'Custom CSV' ? 'CSV' : analysis.datasetKey === 'SQL Dump' ? 'SQL' : 'DEMO'}
+                {String(badgeText).toUpperCase()}
               </span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Navigation Links */}
+      {/* Analysis Navigation Links */}
       <div className="flex-1 py-6 px-4 space-y-2 overflow-y-auto">
         {BUSINESS_NAV_LINKS.map((link) => {
           const Icon = link.icon
@@ -73,14 +90,21 @@ export default function BusinessSidebar() {
         })}
       </div>
 
-      {/* Disconnect Button */}
-      <div className="p-4 border-t border-white/10">
+      {/* Return to Main Page (Data Hub) + Disconnect */}
+      <div className="p-4 border-t border-white/10 space-y-2">
+        <Link
+          to="/"
+          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-dark-900 hover:bg-dark-800 text-gray-200 rounded-xl text-xs font-semibold transition-all border border-white/10"
+        >
+          <ArrowLeftRight className="w-3.5 h-3.5 text-primary" />
+          Manage Data Sources (Main)
+        </Link>
         <button
           onClick={handleDisconnect}
-          className="w-full flex items-center justify-center gap-2 px-4 py-3 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-xl text-sm font-semibold transition-all border border-red-500/30"
+          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-xl text-xs font-semibold transition-all border border-red-500/30"
         >
           <LogOut className="w-4 h-4" />
-          Disconnect Database
+          Disconnect Workspace
         </button>
       </div>
     </div>
