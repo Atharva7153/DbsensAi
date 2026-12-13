@@ -254,8 +254,29 @@ export default function UploadPage() {
       } finally {
         setIsUploading(false)
       }
+    } else if (/\.(tsv|xlsx|xls|jsonl|ndjson|xml|txt|md|markdown)$/i.test(uploadedFile.name)) {
+      setIsUploading(true)
+      setUploadError(null)
+      try {
+        const formData = new FormData()
+        formData.append('file', uploadedFile)
+        const response = await apiPost('/api/upload-file', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+          timeout: 60000
+        })
+        if (response.data?.success) {
+          startAnalysis(response.data.datasetKey, response.data.customDetails)
+          navigate('/processing')
+        } else {
+          setUploadError(response.data?.error || 'Failed to upload file.')
+        }
+      } catch (err) {
+        setUploadError(err.response?.data?.error || err.message || 'Failed to upload file.')
+      } finally {
+        setIsUploading(false)
+      }
     } else {
-      setUploadError('Unsupported file type. Please upload a .csv, .json, .sql, .db, or .sqlite file.')
+      setUploadError('Unsupported file type. Supported formats: .csv, .tsv, .xlsx, .xls, .json, .jsonl, .xml, .sql, .db, .sqlite, .txt, .md.')
     }
   }
 
@@ -383,8 +404,8 @@ export default function UploadPage() {
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-r from-primary to-secondary flex items-center justify-center mx-auto mb-4 shadow-lg">
                 <UploadIcon className="w-8 h-8 text-white" />
               </div>
-              <h2 className="text-2xl font-semibold mb-2">Drag and drop your schema or database file</h2>
-              <p className="text-gray-400 mb-6">Supports SQL Dumps (.sql), SQLite (.db), JSON Schemas, or CSV Exports</p>
+              <h2 className="text-2xl font-semibold mb-2">Drag and drop your schema, dataset, or document</h2>
+              <p className="text-gray-400 mb-6">Supports CSV, TSV, Excel (.xlsx/.xls), JSON, JSONL, XML, SQL Dumps, SQLite, TXT, and Markdown</p>
 
               {uploadedFile ? (
                 <div className="bg-dark-800/80 border border-primary/40 rounded-xl p-4 max-w-md mx-auto mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -423,7 +444,7 @@ export default function UploadPage() {
                   <span>{isOnline ? 'Browse Files' : 'Servers Waking Up...'}</span>
                   <input
                     type="file"
-                    accept=".sql,.db,.sqlite,.json,.csv"
+                    accept=".sql,.db,.sqlite,.sqlite3,.json,.jsonl,.ndjson,.xml,.csv,.tsv,.xlsx,.xls,.txt,.md,.markdown"
                     className="hidden"
                     onChange={handleFileSelect}
                     disabled={!isOnline}

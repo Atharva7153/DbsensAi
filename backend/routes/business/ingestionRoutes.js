@@ -14,6 +14,12 @@ import {
 import { sanitizeWorkspaceId } from '../../lib/security.js'
 import { parseSqlDump } from '../../lib/sqlParser.js'
 import {
+  parseDelimitedText,
+  parseJsonOrJsonlText,
+  parseXmlText,
+  parseTextOrMarkdownContent
+} from '../../lib/multiFormatParser.js'
+import {
   getActorScope,
   saveBusinessConnection,
   getBusinessConnection,
@@ -440,7 +446,11 @@ router.post('/ingest/json', (req, res) => {
         sourceType: 'json',
         sourceCategory: 'file',
         availableTables: tablesToIngest.map((t) => t.tableName),
-        selectedTables: tablesToIngest.map((t) => t.tableName)
+        selectedTables: tablesToIngest.map((t) => t.tableName),
+        schemaMetadata: {
+          formatCategory: 'structured',
+          rawStructured: Array.isArray(raw) ? raw.slice(0, 250) : raw
+        }
       })
 
       const analysisOutcome = await runUnifiedSourceAnalysis({ req, workspaceId, userId, sourceId: src.sourceId })
@@ -450,6 +460,83 @@ router.post('/ingest/json', (req, res) => {
     } finally {
       try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path) } catch {}
     }
+  })
+})
+
+async function handleStructuredOrDocIngestion({ req, res, expectedFormat }) {
+  const { workspaceId, userId } = getActorScope(req)
+  const replaceExisting = String(req.body?.replaceExisting ?? 'true') !== 'false'
+  const origName = req.file.originalname || 'dataset'
+  const ext = path.extname(origName).toLowerCase()
+
+  try {
+    const text = fs.readFileSync(req.file.path, 'utf-8')
+    let parsed
+    if (expectedFormat === 'tsv' || ext === '.tsv') {
+      parsed = parseDelimitedText(text, origName, '\t')
+    } else if (expectedFormat === 'jsonl' || ext === '.jsonl' || ext === '.ndjson') {
+      parsed = parseJsonOrJsonlText(text, origName)
+    } else if (expectedFormat === 'xml' || ext === '.xml') {
+      parsed = parseXmlText(text, origName)
+    } else {
+      parsed = parseTextOrMarkdownContent(text, origName)
+    }
+
+    await ingestTablesIntoWorkspaceSqlite(workspaceId, parsed.tables, replaceExisting)
+
+    const src = await upsertBusinessSource({
+      workspaceId,
+      userId,
+      sourceName: origName,
+      sourceType: parsed.sourceFormat,
+      sourceCategory: 'file',
+      availableTables: parsed.tables.map((t) => t.tableName),
+      selectedTables: parsed.tables.map((t) => t.tableName),
+      schemaMetadata: {
+        formatCategory: parsed.formatCategory,
+        rawStructured: parsed.rawStructured || null,
+        rawDocument: parsed.rawDocument || null
+      }
+    })
+
+    const analysisOutcome = await runUnifiedSourceAnalysis({ req, workspaceId, userId, sourceId: src.sourceId })
+    return res.json({ success: true, source: analysisOutcome.source, customDetails: analysisOutcome.customDetails })
+  } catch (err) {
+    return res.status(400).json({ error: err.message || `${expectedFormat.toUpperCase()} ingestion failed.` })
+  } finally {
+    try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path) } catch {}
+  }
+}
+
+router.post('/ingest/tsv', (req, res) => {
+  generalFileUpload.single('file')(req, res, (multerErr) => {
+    if (multerErr) return res.status(400).json({ error: multerErr.message })
+    if (!req.file) return res.status(400).json({ error: 'Please upload a .tsv file.' })
+    return handleStructuredOrDocIngestion({ req, res, expectedFormat: 'tsv' })
+  })
+})
+
+router.post('/ingest/jsonl', (req, res) => {
+  generalFileUpload.single('file')(req, res, (multerErr) => {
+    if (multerErr) return res.status(400).json({ error: multerErr.message })
+    if (!req.file) return res.status(400).json({ error: 'Please upload a .jsonl or .ndjson file.' })
+    return handleStructuredOrDocIngestion({ req, res, expectedFormat: 'jsonl' })
+  })
+})
+
+router.post('/ingest/xml', (req, res) => {
+  generalFileUpload.single('file')(req, res, (multerErr) => {
+    if (multerErr) return res.status(400).json({ error: multerErr.message })
+    if (!req.file) return res.status(400).json({ error: 'Please upload a .xml file.' })
+    return handleStructuredOrDocIngestion({ req, res, expectedFormat: 'xml' })
+  })
+})
+
+router.post('/ingest/text', (req, res) => {
+  generalFileUpload.single('file')(req, res, (multerErr) => {
+    if (multerErr) return res.status(400).json({ error: multerErr.message })
+    if (!req.file) return res.status(400).json({ error: 'Please upload a .txt or .md file.' })
+    return handleStructuredOrDocIngestion({ req, res, expectedFormat: 'text' })
   })
 })
 

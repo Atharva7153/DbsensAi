@@ -26,6 +26,11 @@ export function normalizeSourceType(raw) {
   if (s === 'duckdb' || s === 'duck') return 'duckdb'
   if (s === 'parquet') return 'parquet'
   if (s === 'excel' || s === 'xlsx' || s === 'xls') return 'excel'
+  if (s === 'tsv') return 'tsv'
+  if (s === 'jsonl' || s === 'ndjson') return 'jsonl'
+  if (s === 'xml') return 'xml'
+  if (s === 'txt' || s === 'text') return 'txt'
+  if (s === 'md' || s === 'markdown') return 'markdown'
   if (s === 'csv' || s === 'json' || s === 'sql' || s === 'sqlite') return s
   if (s === 'pg' || s.includes('postgres')) return 'postgresql'
   if (s.includes('mysql') || s.includes('mariadb')) return 'mysql'
@@ -36,7 +41,7 @@ export function normalizeSourceType(raw) {
 
 export function getSourceCategory(sourceType) {
   const norm = normalizeSourceType(sourceType)
-  if (['excel', 'csv', 'json', 'sql', 'sqlite', 'parquet'].includes(norm)) return 'file'
+  if (['excel', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'txt', 'markdown', 'sql', 'sqlite', 'parquet'].includes(norm)) return 'file'
   if (['postgresql', 'mysql', 'external_sqlite', 'mongodb'].includes(norm)) return 'database'
   if (['snowflake', 'bigquery'].includes(norm)) return 'warehouse'
   if (norm === 'duckdb') return 'analytical'
@@ -45,7 +50,7 @@ export function getSourceCategory(sourceType) {
 
 export function getBusinessConnector(sourceType) {
   const norm = normalizeSourceType(sourceType)
-  if (['excel', 'csv', 'json', 'sql', 'sqlite'].includes(norm)) {
+  if (['excel', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'txt', 'markdown', 'sql', 'sqlite'].includes(norm)) {
     return workspaceSqliteAdapter
   }
   return BUSINESS_CONNECTORS[norm] || null
@@ -79,7 +84,7 @@ export async function resolveExecutionTarget({
     }
     const normType = normalizeSourceType(src.sourceType)
 
-    if (['excel', 'csv', 'json', 'sql', 'sqlite'].includes(normType) && !src.config?.host && !src.config?.filename) {
+    if (['excel', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'txt', 'markdown', 'sql', 'sqlite'].includes(normType) && !src.config?.host && !src.config?.filename) {
       return {
         kind: 'workspace_sqlite',
         sourceType: normType,

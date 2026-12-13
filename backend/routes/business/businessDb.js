@@ -164,6 +164,37 @@ const initPromise = (async () => {
       created_at TEXT NOT NULL
     )
   `)
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS business_glossary_metrics (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      user_id TEXT NOT NULL DEFAULT 'anonymous',
+      metric_name TEXT NOT NULL,
+      sql_expression TEXT NOT NULL,
+      owner_department TEXT NOT NULL DEFAULT 'Executive',
+      description TEXT NOT NULL DEFAULT '',
+      verified_flag INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `)
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS business_briefing_configs (
+      workspace_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL DEFAULT 'anonymous',
+      enabled INTEGER NOT NULL DEFAULT 0,
+      frequency TEXT NOT NULL DEFAULT 'weekly',
+      channel TEXT NOT NULL DEFAULT 'email',
+      destination TEXT NOT NULL DEFAULT '',
+      send_time TEXT NOT NULL DEFAULT '08:30',
+      include_kpis INTEGER NOT NULL DEFAULT 1,
+      include_trends INTEGER NOT NULL DEFAULT 1,
+      last_sent_at TEXT,
+      updated_at TEXT NOT NULL
+    )
+  `)
 })().catch((err) => {
   console.error('Business DB initialization error:', err)
 })
@@ -783,4 +814,174 @@ export async function markWorkspaceSqliteSourcesSuperseded(workspaceId) {
      WHERE workspace_id = ? AND source_type IN ('excel', 'csv', 'json', 'sql', 'sqlite') AND connection_id IS NULL`,
     [now, workspaceId]
   )
+}
+
+// ─── Semantic Metric Glossary & Scheduled Briefings ───────────────────────────
+
+function formatGlossaryRow(r) {
+  if (!r) return null
+  return {
+    id: r.id,
+    workspace_id: r.workspace_id,
+    workspaceId: r.workspace_id,
+    user_id: r.user_id,
+    metric_name: r.metric_name,
+    sql_expression: r.sql_expression,
+    owner_department: r.owner_department || 'Executive',
+    description: r.description || '',
+    verified_flag: Boolean(r.verified_flag),
+    created_at: r.created_at,
+    updated_at: r.updated_at
+  }
+}
+
+export async function listGlossaryMetrics(workspaceId, { verifiedOnly = false } = {}) {
+  await ensureBusinessDb()
+  const rows = verifiedOnly
+    ? await all(
+        `SELECT * FROM business_glossary_metrics WHERE workspace_id = ? AND verified_flag = 1 ORDER BY updated_at DESC`,
+        [workspaceId]
+      )
+    : await all(
+        `SELECT * FROM business_glossary_metrics WHERE workspace_id = ? ORDER BY verified_flag DESC, updated_at DESC`,
+        [workspaceId]
+      )
+  return rows.map(formatGlossaryRow)
+}
+
+export async function createGlossaryMetric(workspaceId, userId = 'anonymous', payload = {}) {
+  await ensureBusinessDb()
+  const id = `mdef_${crypto.randomBytes(8).toString('hex')}`
+  const now = new Date().toISOString()
+  await run(
+    `INSERT INTO business_glossary_metrics
+     (id, workspace_id, user_id, metric_name, sql_expression, owner_department, description, verified_flag, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      workspaceId,
+      userId,
+      String(payload.metric_name || '').trim(),
+      String(payload.sql_expression || '').trim(),
+      String(payload.owner_department || 'Executive').trim(),
+      String(payload.description || '').trim(),
+      payload.verified_flag ? 1 : 0,
+      now,
+      now
+    ]
+  )
+  return formatGlossaryRow(await get(`SELECT * FROM business_glossary_metrics WHERE id = ?`, [id]))
+}
+
+export async function updateGlossaryMetric(workspaceId, metricId, patch = {}) {
+  await ensureBusinessDb()
+  const existing = await get(
+    `SELECT * FROM business_glossary_metrics WHERE id = ? AND workspace_id = ?`,
+    [metricId, workspaceId]
+  )
+  if (!existing) return null
+
+  const now = new Date().toISOString()
+  await run(
+    `UPDATE business_glossary_metrics
+     SET metric_name = ?, sql_expression = ?, owner_department = ?, description = ?, verified_flag = ?, updated_at = ?
+     WHERE id = ? AND workspace_id = ?`,
+    [
+      patch.metric_name !== undefined ? String(patch.metric_name).trim() : existing.metric_name,
+      patch.sql_expression !== undefined ? String(patch.sql_expression).trim() : existing.sql_expression,
+      patch.owner_department !== undefined ? String(patch.owner_department).trim() : existing.owner_department,
+      patch.description !== undefined ? String(patch.description).trim() : existing.description,
+      patch.verified_flag !== undefined ? (patch.verified_flag ? 1 : 0) : existing.verified_flag,
+      now,
+      metricId,
+      workspaceId
+    ]
+  )
+  return formatGlossaryRow(await get(`SELECT * FROM business_glossary_metrics WHERE id = ?`, [metricId]))
+}
+
+export async function deleteGlossaryMetric(workspaceId, metricId) {
+  await ensureBusinessDb()
+  const res = await run(
+    `DELETE FROM business_glossary_metrics WHERE id = ? AND workspace_id = ?`,
+    [metricId, workspaceId]
+  )
+  return res.changes > 0
+}
+
+export async function getBriefingConfig(workspaceId) {
+  await ensureBusinessDb()
+  const row = await get(`SELECT * FROM business_briefing_configs WHERE workspace_id = ?`, [workspaceId])
+  if (!row) {
+    return {
+      workspaceId,
+      enabled: false,
+      frequency: 'weekly',
+      channel: 'email',
+      destination: '',
+      sendTime: '08:30',
+      includeKpis: true,
+      includeTrends: true,
+      lastSentAt: null,
+      updatedAt: null
+    }
+  }
+  return {
+    workspaceId: row.workspace_id,
+    enabled: Boolean(row.enabled),
+    frequency: row.frequency || 'weekly',
+    channel: row.channel || 'email',
+    destination: row.destination || '',
+    sendTime: row.send_time || '08:30',
+    includeKpis: Boolean(row.include_kpis),
+    includeTrends: Boolean(row.include_trends),
+    lastSentAt: row.last_sent_at || null,
+    updatedAt: row.updated_at
+  }
+}
+
+export async function saveBriefingConfig(workspaceId, userId = 'anonymous', cfg = {}) {
+  await ensureBusinessDb()
+  const now = new Date().toISOString()
+  const current = await getBriefingConfig(workspaceId)
+  const next = {
+    enabled: cfg.enabled !== undefined ? (cfg.enabled ? 1 : 0) : current.enabled ? 1 : 0,
+    frequency: ['daily', 'weekly'].includes(cfg.frequency) ? cfg.frequency : current.frequency,
+    channel: ['slack', 'email'].includes(cfg.channel) ? cfg.channel : current.channel,
+    destination: cfg.destination !== undefined ? String(cfg.destination).trim() : current.destination,
+    sendTime: cfg.sendTime ? String(cfg.sendTime).trim() : current.sendTime,
+    includeKpis: cfg.includeKpis !== undefined ? (cfg.includeKpis ? 1 : 0) : current.includeKpis ? 1 : 0,
+    includeTrends: cfg.includeTrends !== undefined ? (cfg.includeTrends ? 1 : 0) : current.includeTrends ? 1 : 0,
+    lastSentAt: cfg.lastSentAt !== undefined ? cfg.lastSentAt : current.lastSentAt
+  }
+
+  await run(
+    `INSERT INTO business_briefing_configs
+     (workspace_id, user_id, enabled, frequency, channel, destination, send_time, include_kpis, include_trends, last_sent_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(workspace_id) DO UPDATE SET
+       enabled = excluded.enabled,
+       frequency = excluded.frequency,
+       channel = excluded.channel,
+       destination = excluded.destination,
+       send_time = excluded.send_time,
+       include_kpis = excluded.include_kpis,
+       include_trends = excluded.include_trends,
+       last_sent_at = excluded.last_sent_at,
+       updated_at = excluded.updated_at`,
+    [
+      workspaceId,
+      userId,
+      next.enabled,
+      next.frequency,
+      next.channel,
+      next.destination,
+      next.sendTime,
+      next.includeKpis,
+      next.includeTrends,
+      next.lastSentAt,
+      now
+    ]
+  )
+  return getBriefingConfig(workspaceId)
 }

@@ -4,7 +4,7 @@ import axios from 'axios'
 import { dbAll } from '../../config/database.js'
 import { sanitizeAndValidateSelectSql } from '../../lib/sqlSafety.js'
 import { getAiForwardHeaders, getLLMClient } from '../../services/llmService.js'
-import { getActorScope, getBusinessSource } from './businessDb.js'
+import { getActorScope, getBusinessSource, listGlossaryMetrics } from './businessDb.js'
 import { resolveExecutionTarget, executeReadOnlyForTarget } from './connectors/connectorRegistry.js'
 import { validateMultiSourceSelection } from './analysisEngine.js'
 import { retrieveBusinessRagChunks } from './businessRagEngine.js'
@@ -50,7 +50,7 @@ async function inspectTargetTables(target, schemaContext = null) {
   return Array.isArray(schemaContext?.tables) ? schemaContext.tables : []
 }
 
-function buildCompactSchemaPrompt(tables, ragChunks, relationships = []) {
+function buildCompactSchemaPrompt(tables, ragChunks, relationships = [], glossaryMetrics = []) {
   const parts = []
   if (Array.isArray(tables) && tables.length > 0) {
     parts.push('LIVE DATABASE TABLES & COLUMNS:')
@@ -60,6 +60,13 @@ function buildCompactSchemaPrompt(tables, ragChunks, relationships = []) {
         .join(', ')
       const tag = t.domainTag ? ` [${t.domainTag}]` : ''
       parts.push(`- ${t.name}${tag} [${t.records ?? '?'} rows]: ${colDesc}`)
+    }
+  }
+  if (Array.isArray(glossaryMetrics) && glossaryMetrics.length > 0) {
+    parts.push('\nCANONICAL WORKSPACE KPI GLOSSARY (PREFER THESE EXACT SQL FORMULAS):')
+    for (const g of glossaryMetrics.slice(0, 20)) {
+      const badge = g.verified_flag ? 'VERIFIED' : 'DRAFT'
+      parts.push(`- ${g.metric_name} [${badge}, ${g.owner_department || 'Executive'}]: ${g.sql_expression}${g.description ? ` — ${g.description}` : ''}`)
     }
   }
   if (Array.isArray(relationships) && relationships.length > 0) {
@@ -461,7 +468,16 @@ router.post('/copilot-query', async (req, res) => {
     return meta ? { ...t, domainTag: meta.domainTag } : t
   })
   const relationships = Array.isArray(target.source?.relationships) ? target.source.relationships : []
-  const schemaPrompt = buildCompactSchemaPrompt(enrichedTables, ragChunks, relationships)
+  const dbGlossary = await listGlossaryMetrics(workspaceId).catch(() => [])
+  const clientGlossary = Array.isArray(schemaContext?.glossaryMetrics) ? schemaContext.glossaryMetrics : []
+  const seenGlossary = new Set()
+  const glossaryMetrics = [...dbGlossary, ...clientGlossary].filter((g) => {
+    const k = String(g?.metric_name || '').trim().toLowerCase()
+    if (!k || seenGlossary.has(k)) return false
+    seenGlossary.add(k)
+    return true
+  })
+  const schemaPrompt = buildCompactSchemaPrompt(enrichedTables, ragChunks, relationships, glossaryMetrics)
 
   // 2. Plan analytical query + visualization via LLM (or heuristic fallback)
   let llm = null

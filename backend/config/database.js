@@ -8,6 +8,9 @@ import path from 'path'
 import fs from 'fs'
 import { fileURLToPath } from 'url'
 import { sanitizeWorkspaceId } from '../lib/security.js'
+import { initPostgresControlPlane } from './postgres.js'
+
+initPostgresControlPlane().catch(() => {})
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)

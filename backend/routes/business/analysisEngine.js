@@ -4,6 +4,7 @@ import axios from 'axios'
 import sqlite3 from 'sqlite3'
 
 import { getWorkspaceDbPath } from '../../config/database.js'
+import { pollAiJob } from '../../lib/analysisFormatter.js'
 import { getAiForwardHeaders } from '../../services/llmService.js'
 import { getBusinessSource, upsertBusinessSource } from './businessDb.js'
 import { resolveExecutionTarget, normalizeSourceType, getSourceCategory } from './connectors/connectorRegistry.js'
@@ -316,12 +317,16 @@ async function syncSourceToAiLayer(req, target, tables) {
         `business_mirror_${target.source?.sourceId || 'tmp'}.db`
       )
       await materializeTablesToMirrorSqlite(mirrorPath, tables)
+      const forwardOpts = req ? getAiForwardHeaders(req) : {}
       try {
         const res = await axios.post(
           `${AI_LAYER_URL}/api/analyze`,
           { dbType: 'sqlite', filename: mirrorPath, workspaceId: wsId },
-          { headers: req ? getAiForwardHeaders(req) : {}, timeout: 45000 }
+          { ...forwardOpts, timeout: 45000 }
         )
+        if (res.status === 202 || res.data?.async) {
+          return await pollAiJob(AI_LAYER_URL, res.data.job_id, forwardOpts, 180000)
+        }
         return res.data
       } finally {
         try { if (fs.existsSync(mirrorPath)) fs.unlinkSync(mirrorPath) } catch {}
@@ -329,10 +334,14 @@ async function syncSourceToAiLayer(req, target, tables) {
     }
 
     if (analyzePayload) {
+      const forwardOpts = req ? getAiForwardHeaders(req) : {}
       const res = await axios.post(`${AI_LAYER_URL}/api/analyze`, analyzePayload, {
-        headers: req ? getAiForwardHeaders(req) : {},
+        ...forwardOpts,
         timeout: 45000
       })
+      if (res.status === 202 || res.data?.async) {
+        return await pollAiJob(AI_LAYER_URL, res.data.job_id, forwardOpts, 180000)
+      }
       return res.data
     }
   } catch (err) {
@@ -463,9 +472,13 @@ export async function runUnifiedSourceAnalysis({
 
     const mermaidErDiagram = buildMermaidErDiagram(enrichedTables, relationships)
 
+    const existingMeta = existing.schema_metadata || {}
     const schemaMetadata = {
       sourceLabel: fullSchema?.sourceLabel || existing.sourceName,
       dialect: target.dialect,
+      formatCategory: existingMeta.formatCategory || null,
+      rawDocument: existingMeta.rawDocument || null,
+      rawStructured: existingMeta.rawStructured || null,
       tables: enrichedTables,
       dependencyGraph: cycleInfo.dependencyGraph,
       circularDependencies: cycleInfo.circularDependencies,

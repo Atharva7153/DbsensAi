@@ -15,6 +15,7 @@ import {
 } from '../lib/analysisState'
 import { useNavigate, Link } from 'react-router-dom'
 import { apiPost, buildApiUrl, buildApiHeaders } from '../lib/apiClient'
+import { awaitAsyncJob } from '../lib/jobClient'
 import { useAppVersion, APP_VERSIONS } from '../config/appVersion'
 
 const AGENT_NAME_TO_IDX = {
@@ -253,17 +254,38 @@ export default function Processing() {
         }
 
         if (!completedReceived) {
-          // Fallback to non-streaming endpoint if SSE closed early
-          const aiRes = await apiPost('/api/analyze', payload)
-          if (aiRes.data?.success && aiRes.data?.customDetails) {
+          // Enqueue async worker job via /api/analyze & track SSE/polling progress
+          const aiRes = await apiPost('/api/analyze', payload, { timeout: 20000 })
+          let resolvedPayload = aiRes.data
+          if (aiRes.data?.async && aiRes.data?.job_id) {
+            const awaited = await awaitAsyncJob(aiRes.data, {
+              onProgress: (jobEvt) => {
+                const doneNames = jobEvt.completed_agents || []
+                const doneIndices = [0, ...doneNames.map((n) => AGENT_NAME_TO_IDX[n]).filter((i) => i !== undefined)]
+                const uniqueDone = [...new Set(doneIndices)]
+                const pct = Number.isFinite(jobEvt.progress)
+                  ? Math.min(95, jobEvt.progress)
+                  : Math.min(95, Math.round((uniqueDone.length / AGENT_PIPELINE_STEPS.length) * 100))
+                updateAnalysis((c) => ({
+                  ...c,
+                  completedAgents: uniqueDone,
+                  activeAgent: Math.min(AGENT_PIPELINE_STEPS.length - 1, Math.max(...uniqueDone, 0) + 1),
+                  progress: Math.max(c.progress || 0, pct),
+                  agentTimes: jobEvt.agent_times || c.agentTimes
+                }))
+              }
+            })
+            resolvedPayload = awaited.result
+          }
+          if (resolvedPayload?.success && resolvedPayload?.customDetails) {
             updateAnalysis((c) => completeAnalysis({
               ...c,
-              customData: { ...(c.customData || {}), ...aiRes.data.customDetails },
-              tables: aiRes.data.customDetails.tables || c.tables,
-              relationships: aiRes.data.customDetails.relationships || c.relationships,
-              ragChunks: aiRes.data.customDetails.ragChunks || c.ragChunks,
-              insights: aiRes.data.customDetails.insights?.insights || c.insights,
-              agentTimes: aiRes.data.agentTimes || c.agentTimes
+              customData: { ...(c.customData || {}), ...resolvedPayload.customDetails },
+              tables: resolvedPayload.customDetails.tables || c.tables,
+              relationships: resolvedPayload.customDetails.relationships || c.relationships,
+              ragChunks: resolvedPayload.customDetails.ragChunks || c.ragChunks,
+              insights: resolvedPayload.customDetails.insights?.insights || c.insights,
+              agentTimes: resolvedPayload.agentTimes || c.agentTimes
             }))
           }
         }

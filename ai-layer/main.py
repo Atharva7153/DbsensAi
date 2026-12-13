@@ -1,18 +1,21 @@
 # [SHARED CORE FILE - TEAM COORDINATION REQUIRED]
 # Used by BOTH DBSense Business and DBSense AI.
 # STOP AND WARN YOUR TEAMMATES before modifying this file so no merge conflicts or breaking changes occur.
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+import asyncio
 import json
 import os
 import re
 
 from context import request_gateway_url
+from job_queue import enqueue_task, get_job, is_celery_enabled
+from worker import execute_analyze_job
 from llm_factory import invoke_llm
 from agents.master_agent import MasterAgent
 from agents.rag_agent import RAGKnowledgeAgent
@@ -94,7 +97,11 @@ class ChatRequest(BaseModel):
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "AI Layer"}
+    return {
+        "status": "ok",
+        "service": "AI Layer",
+        "queue_backend": "celery-redis" if is_celery_enabled() else "local-thread",
+    }
 
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
@@ -103,16 +110,87 @@ def ping():
 
 
 @app.post("/api/analyze")
-def analyze_database(config: ConnectionConfig, request: Request):
+def analyze_database(
+    config: ConnectionConfig,
+    request: Request,
+    sync: bool = Query(default=False, description="Set true for blocking legacy execution"),
+):
     try:
         ws_id = request.headers.get("x-workspace-id") or config.workspaceId or "default"
         cfg = config.model_dump()
         cfg["workspaceId"] = ws_id
-        agent = MasterAgent(workspace_id=ws_id)
-        results = agent.execute_workflow(cfg)
-        return results
+        if sync:
+            agent = MasterAgent(workspace_id=ws_id)
+            return agent.execute_workflow(cfg)
+
+        dispatch = enqueue_task(
+            job_type="analyze",
+            celery_task_name="dbsense.analyze_database",
+            task_args=[cfg],
+            local_runner=execute_analyze_job,
+            workspace_id=ws_id,
+            meta={"dbType": cfg.get("dbType"), "dbName": cfg.get("dbName") or cfg.get("filename")},
+        )
+        job_id = dispatch["job_id"]
+        return JSONResponse(
+            status_code=202,
+            content={
+                "success": True,
+                "async": True,
+                "job_id": job_id,
+                "status": dispatch["status"],
+                "backend": dispatch["backend"],
+                "status_url": f"/api/jobs/{job_id}",
+                "stream_url": f"/api/jobs/{job_id}/stream",
+            },
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found or expired")
+    return job
+
+
+@app.get("/api/jobs/{job_id}/stream")
+async def stream_job_status(job_id: str, request: Request):
+    initial = get_job(job_id)
+    if not initial:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found or expired")
+
+    async def event_generator():
+        last_signature = None
+        while True:
+            if await request.is_disconnected():
+                break
+            current = get_job(job_id)
+            if not current:
+                yield f"data: {json.dumps({'job_id': job_id, 'status': 'failed', 'error': 'Job expired'})}\n\n"
+                break
+
+            sig = (
+                current.get("status"),
+                current.get("stage"),
+                current.get("progress"),
+                current.get("updated_at"),
+            )
+            if sig != last_signature:
+                last_signature = sig
+                yield f"data: {json.dumps(current, default=str)}\n\n"
+
+            if current.get("status") in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/analyze-stream")

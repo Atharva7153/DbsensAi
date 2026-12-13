@@ -4,6 +4,9 @@ import copilotRoutes from './copilotRoutes.js'
 import dashboardRoutes from './dashboardRoutes.js'
 import trendMarketRoutes from './trendMarketRoutes.js'
 import analyticsRoutes from './analyticsRoutes.js'
+import kpiPacksRoutes from './kpiPacksRoutes.js'
+import glossaryRoutes from './glossaryRoutes.js'
+import explorerRoutes from './explorerRoutes.js'
 
 const router = express.Router()
 
@@ -12,5 +15,8 @@ router.use('/', copilotRoutes)
 router.use('/', dashboardRoutes)
 router.use('/', trendMarketRoutes)
 router.use('/', analyticsRoutes)
+router.use('/', kpiPacksRoutes)
+router.use('/', glossaryRoutes)
+router.use('/', explorerRoutes)
 
 export default router

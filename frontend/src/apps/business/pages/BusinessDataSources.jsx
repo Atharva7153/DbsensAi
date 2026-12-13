@@ -35,7 +35,11 @@ const CATEGORY_TABS = [
 const FILE_FORMAT_SUBTABS = [
   { id: 'excel', label: 'Excel (.xlsx / .xls)' },
   { id: 'csv', label: 'CSV (.csv)' },
+  { id: 'tsv', label: 'TSV (.tsv)' },
   { id: 'json', label: 'JSON (.json)' },
+  { id: 'jsonl', label: 'JSONL (.jsonl)' },
+  { id: 'xml', label: 'XML (.xml)' },
+  { id: 'text', label: 'Text / Markdown (.txt / .md)' },
   { id: 'sql', label: 'SQL Dump (.sql)' },
   { id: 'sqlite', label: 'SQLite (.db / .sqlite)' },
   { id: 'parquet', label: 'Parquet (.parquet)' }
@@ -473,6 +477,10 @@ export default function BusinessDataSources({ embedded = false }) {
                     accept={
                       fileSubTab === 'sqlite'
                         ? '.db,.sqlite,.sqlite3'
+                        : fileSubTab === 'jsonl'
+                        ? '.jsonl,.ndjson'
+                        : fileSubTab === 'text'
+                        ? '.txt,.md,.markdown'
                         : `.${fileSubTab}`
                     }
                     className="hidden"

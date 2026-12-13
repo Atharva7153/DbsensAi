@@ -8,6 +8,7 @@ import axios from 'axios'
 import { testDatabaseConnection } from '../lib/dbConnector.js'
 import { getAiForwardHeaders } from '../services/llmService.js'
 import { getWorkspaceId, saveWorkspaceConnection, resolveWorkspaceConnection } from '../lib/security.js'
+import { formatAnalysisPayload, pollAiJob } from '../lib/analysisFormatter.js'
 
 const router = express.Router()
 
@@ -30,26 +31,20 @@ router.post('/api/connect-db', async (req, res) => {
     const resolvedConfig = resolveWorkspaceConnection(workspaceId, req.body)
     const connectionId = saveWorkspaceConnection(workspaceId, resolvedConfig)
 
+    const forwardHeaders = getAiForwardHeaders(req)
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
     const response = await axios.post(
       `${aiLayerUrl}/api/analyze`,
       { ...resolvedConfig, workspaceId },
-      getAiForwardHeaders(req)
+      { ...forwardHeaders, timeout: 20000 }
     )
 
-    const pyData = response.data?.results || {}
-    const pySchema = pyData.schema || {}
-    const tablesArray = Array.isArray(pySchema.tables)
-      ? pySchema.tables
-      : Object.values(pySchema.tables || {})
-    const relationships = Array.isArray(pyData.relationships)
-      ? pyData.relationships
-      : (pyData.relationships?.relationships || [])
-    const ragChunks = Array.isArray(pyData.rag?.chunks)
-      ? pyData.rag.chunks
-      : []
+    const rawResult =
+      response.status === 202 || response.data?.async
+        ? await pollAiJob(aiLayerUrl, response.data.job_id, forwardHeaders, 300000)
+        : response.data
 
-    const customDetails = {
+    const formatted = formatAnalysisPayload(rawResult, {
       name: `${resolvedConfig.dbName || resolvedConfig.filename || 'Database'} (${resolvedConfig.dbType || 'Unknown'})`,
       connectionId,
       workspaceId,
@@ -59,30 +54,13 @@ router.post('/api/connect-db', async (req, res) => {
         dbName: resolvedConfig.dbName,
         username: resolvedConfig.username,
         connectionId
-      },
-      tablesCount: pySchema.table_count || tablesArray.length,
-      columnsCount: pySchema.column_count || 0,
-      relationshipsCount: relationships.length,
-      totalRecords: tablesArray.reduce((acc, t) => acc + (t.row_count || 0), 0),
-      qualityScore: pyData.quality?.overall_score ?? 100,
-      anomaliesCount: (pyData.quality?.anomalies || []).length,
-      tables: tablesArray.map(t => ({
-        ...t,
-        records: t.row_count || 0,
-        columns: t.columns || [],
-        sampleRows: t.sample_rows || t.sampleRows || []
-      })),
-      relationships,
-      ragChunks,
-      ragStats: pyData.rag?.stats || { chunks: ragChunks.length, backend: 'chromadb' },
-      insights: pyData.insights || null,
-      dynamicCharts: pyData.visualizations?.charts || null
-    }
+      }
+    })
 
     return res.json({
       success: true,
       datasetKey: 'Custom Database',
-      customDetails
+      customDetails: formatted.customDetails
     })
   } catch (err) {
     console.error('Database analysis error:', err.message || err)

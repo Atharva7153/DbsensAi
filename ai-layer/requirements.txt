@@ -17,3 +17,5 @@ langchain-openai
 fastembed
 pymongo
 dnspython
+redis>=5.0.0
+celery[redis]>=5.4.0

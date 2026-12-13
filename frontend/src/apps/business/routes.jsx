@@ -7,6 +7,8 @@ import BusinessAnalytics from './pages/BusinessAnalytics'
 import BusinessSchemaQuality from './pages/BusinessSchemaQuality'
 import BusinessInsights from './pages/BusinessInsights'
 import BusinessCopilot from './pages/BusinessCopilot'
+import MetricGlossary from './pages/MetricGlossary'
+import BusinessDataExplorer from './pages/BusinessDataExplorer'
 import { BusinessFilterProvider } from './context/BusinessFilterContext'
 
 function BusinessFilterOutlet() {
@@ -37,6 +39,14 @@ export function renderBusinessRoutes() {
           }
         />
         <Route
+          path="/data-explorer"
+          element={
+            <BusinessLayout>
+              <BusinessDataExplorer />
+            </BusinessLayout>
+          }
+        />
+        <Route
           path="/analytics"
           element={
             <BusinessLayout>
@@ -49,6 +59,14 @@ export function renderBusinessRoutes() {
           element={
             <BusinessLayout>
               <BusinessSchemaQuality />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/metric-glossary"
+          element={
+            <BusinessLayout>
+              <MetricGlossary />
             </BusinessLayout>
           }
         />

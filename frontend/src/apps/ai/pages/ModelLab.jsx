@@ -11,6 +11,7 @@ import {
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { apiPost } from '../../../shared/lib/apiClient'
+import { awaitAsyncJob } from '../../../shared/lib/jobClient'
 import { loadAnalysis, DATASETS, isCustomDatasetKey } from '../../../shared/lib/analysisState'
 
 export default function ModelLab() {
@@ -43,6 +44,7 @@ export default function ModelLab() {
 
   const [loadingAdvice, setLoadingAdvice] = useState(false)
   const [runningBenchmark, setRunningBenchmark] = useState(false)
+  const [jobProgressLabel, setJobProgressLabel] = useState('')
   const [benchmarkResult, setBenchmarkResult] = useState(null)
   const [error, setError] = useState('')
   const [showCode, setShowCode] = useState(false)
@@ -155,6 +157,7 @@ export default function ModelLab() {
   const runComparison = async () => {
     if (!targetCol) return
     setRunningBenchmark(true)
+    setJobProgressLabel('Queuing ML benchmark job...')
     setError('')
     try {
       const cfgToRun = prepMode === 'recommended' && advice?.recommended_config
@@ -168,17 +171,31 @@ export default function ModelLab() {
         data: sampleRows,
         db_config: analysis.dbConfig || analysis.customData?.dbConfig || undefined,
         preprocessing: cfgToRun
-      }, { timeout: 120000 })
+      }, { timeout: 20000 })
 
-      if (res.data?.success) {
-        setBenchmarkResult(res.data)
+      let finalResult = res.data
+      if (res.data?.async && res.data?.job_id) {
+        const awaited = await awaitAsyncJob(res.data, {
+          onProgress: (evt) => {
+            if (evt?.stage) {
+              const pct = Number.isFinite(evt.progress) ? ` (${evt.progress}%)` : ''
+              setJobProgressLabel(`${evt.stage.replace(/_/g, ' ')}${pct}`)
+            }
+          }
+        })
+        finalResult = awaited.result
+      }
+
+      if (finalResult?.success) {
+        setBenchmarkResult(finalResult)
       } else {
-        setError(res.data?.error || 'Benchmark failed.')
+        setError(finalResult?.error || 'Benchmark failed.')
       }
     } catch (err) {
       setError(err.response?.data?.error || err.message || 'Benchmark execution failed.')
     } finally {
       setRunningBenchmark(false)
+      setJobProgressLabel('')
     }
   }
 
@@ -361,7 +378,7 @@ export default function ModelLab() {
               className="w-full py-2.5 bg-gradient-to-r from-primary to-secondary text-white rounded-lg text-sm font-bold hover:shadow-glow transition-all flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {runningBenchmark ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              {runningBenchmark ? 'Benchmarking...' : 'Run Algorithm Benchmark'}
+              {runningBenchmark ? (jobProgressLabel || 'Benchmarking...') : 'Run Algorithm Benchmark'}
             </button>
           </div>
         </div>

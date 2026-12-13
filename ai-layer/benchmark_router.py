@@ -5,7 +5,8 @@ with zero data leakage (ColumnTransformer + Pipeline inside K-Fold CV),
 supporting Recommended, Guided Suggestions, and Custom Manual preprocessing.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 import json
@@ -498,9 +499,10 @@ preprocessor = ColumnTransformer([
 """
 
 
-@router.post("/compare-algorithms")
-def compare_algorithms(req: CompareAlgorithmsRequest):
+def _execute_compare_algorithms(req: CompareAlgorithmsRequest, progress_cb=None):
     try:
+        if progress_cb:
+            progress_cb("loading_data", 15)
         df_raw = load_dataframe_safely(
             table_name=req.table_name,
             data=req.data,
@@ -630,6 +632,8 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
             prep_folds = max(2, min(int(cfg.cv_folds), len(df_prep) // 3, 5))
             prep_cv = KFold(n_splits=prep_folds, shuffle=True, random_state=42)
 
+        if progress_cb:
+            progress_cb("evaluating_models", 45)
         prep_results = _evaluate_suite(
             X_prep, y_prep, prep_preprocessor, task_type, prep_cv, handle_imbalance=cfg.handle_imbalance, selected_algos=req.algorithms
         )
@@ -664,6 +668,8 @@ def compare_algorithms(req: CompareAlgorithmsRequest):
         best_entry = valid_comp[0] if valid_comp else None
         best_algo_name = best_entry["algorithm"] if best_entry else "Random Forest"
 
+        if progress_cb:
+            progress_cb("generating_summary", 85)
         # Grounded DS critique (LLM with deterministic fallback)
         ds_explanation = ""
         try:
@@ -753,4 +759,42 @@ Give a concise 3-4 bullet explanation grounded strictly in the numbers above:
         }
     except Exception as e:
         print("Benchmark Error:", traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+        raise ValueError(str(e))
+
+
+@router.post("/compare-algorithms")
+def compare_algorithms(
+    req: CompareAlgorithmsRequest,
+    sync: bool = Query(default=False, description="Set true for legacy blocking execution"),
+):
+    if sync:
+        try:
+            return _execute_compare_algorithms(req)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    from job_queue import enqueue_task
+    from worker import execute_compare_algorithms_job
+
+    payload = req.model_dump()
+    dispatch = enqueue_task(
+        job_type="compare_algorithms",
+        celery_task_name="dbsense.compare_algorithms",
+        task_args=[payload],
+        local_runner=execute_compare_algorithms_job,
+        workspace_id=req.workspace_id or "default",
+        meta={"target_column": req.target_column, "table_name": req.table_name},
+    )
+    job_id = dispatch["job_id"]
+    return JSONResponse(
+        status_code=202,
+        content={
+            "success": True,
+            "async": True,
+            "job_id": job_id,
+            "status": dispatch["status"],
+            "backend": dispatch["backend"],
+            "status_url": f"/api/jobs/{job_id}",
+            "stream_url": f"/api/jobs/{job_id}/stream",
+        },
+    )

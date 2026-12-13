@@ -10,8 +10,20 @@ import { getAiForwardHeaders, getLLMClient } from '../services/llmService.js'
 import { executeDynamicQuery } from '../lib/dbConnector.js'
 import { getWorkspaceId, resolveWorkspaceConnection } from '../lib/security.js'
 import { sanitizeAndValidateSelectSql } from '../lib/sqlSafety.js'
+import { formatAnalysisPayload } from '../lib/analysisFormatter.js'
+import { recordJobAudit } from '../config/postgres.js'
 
 const router = express.Router()
+
+const jobMetaCache = new Map()
+function rememberJobMeta(jobId, meta) {
+  if (!jobId) return
+  if (jobMetaCache.size >= 500) {
+    const oldestKey = jobMetaCache.keys().next().value
+    if (oldestKey) jobMetaCache.delete(oldestKey)
+  }
+  jobMetaCache.set(jobId, meta)
+}
 
 // Helper to safely parse formatted currency or comma-separated numbers (e.g. "$52,400.00" -> 52400)
 function parseCleanNumber(val) {
@@ -24,7 +36,7 @@ function parseCleanNumber(val) {
 
 
 
-// Analyze existing workspace DB Endpoint (used after CSV/SQL/JSON upload)
+// Analyze existing workspace DB Endpoint (enqueues async Celery/worker job by default)
 router.post('/api/analyze', async (req, res) => {
   try {
     const workspaceId = getWorkspaceId(req)
@@ -41,50 +53,150 @@ router.post('/api/analyze', async (req, res) => {
       workspaceId
     }
 
+    const syncFlag = req.query?.sync === 'true' || req.body?.sync === true
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
-    const response = await axios.post(`${aiLayerUrl}/api/analyze`, payload, getAiForwardHeaders(req))
-    
-    const pyData = response.data?.results || {}
-    const pySchema = pyData.schema || {}
-    const tablesArray = Array.isArray(pySchema.tables)
-      ? pySchema.tables
-      : Object.values(pySchema.tables || {})
-    const relationships = Array.isArray(pyData.relationships)
-      ? pyData.relationships
-      : (pyData.relationships?.relationships || [])
-    const ragChunks = Array.isArray(pyData.rag?.chunks) ? pyData.rag.chunks : []
-    
-    const customDetails = {
-      name: `${req.body.filename || req.body.dbName || 'Uploaded Database'}`,
-      workspaceId,
-      tablesCount: pySchema.table_count || tablesArray.length,
-      columnsCount: pySchema.column_count || 0,
-      relationshipsCount: relationships.length,
-      totalRecords: tablesArray.reduce((acc, t) => acc + (t.row_count || 0), 0),
-      qualityScore: pyData.quality?.overall_score ?? 100,
-      anomaliesCount: (pyData.quality?.anomalies || []).length,
-      tables: tablesArray.map(t => ({
-        ...t,
-        records: t.row_count || 0,
-        columns: t.columns || [],
-        sampleRows: (t.sample_rows || t.sampleRows || []).slice(0, 50)
-      })),
-      relationships,
-      ragChunks,
-      ragStats: pyData.rag?.stats || { chunks: ragChunks.length, backend: 'chromadb' },
-      insights: pyData.insights || null,
-      dynamicCharts: pyData.visualizations?.charts || null
+    const response = await axios.post(`${aiLayerUrl}/api/analyze`, payload, {
+      ...(syncFlag ? { params: { sync: 'true' } } : {}),
+      ...getAiForwardHeaders(req),
+      timeout: syncFlag ? 300000 : 20000
+    })
+
+    const meta = {
+      name: `${req.body?.filename || req.body?.dbName || 'Uploaded Database'}`,
+      filename: req.body?.filename,
+      dbName: req.body?.dbName,
+      workspaceId
     }
 
-    return res.json({
-      success: true,
-      datasetKey: 'Custom Database',
-      customDetails,
-      agentTimes: response.data?.agent_times || {}
-    })
+    if (response.status === 202 || response.data?.async) {
+      const jobId = response.data.job_id
+      rememberJobMeta(jobId, meta)
+      recordJobAudit({
+        jobId,
+        jobType: 'analyze',
+        workspaceId,
+        status: response.data.status || 'queued',
+        backend: response.data.backend || '',
+        meta
+      })
+      return res.status(202).json({
+        ...response.data,
+        status_url: `/api/jobs/${jobId}`,
+        stream_url: `/api/jobs/${jobId}/stream`
+      })
+    }
+
+    return res.json(formatAnalysisPayload(response.data, meta))
   } catch (err) {
     console.error('AI Analysis error:', err.message || err)
     return res.status(500).json({ error: err.response?.data?.detail || err.message || 'Failed to run AI analysis' })
+  }
+})
+
+
+// Async Job Status Polling Endpoint (used by /api/analyze & /api/ml/compare-algorithms)
+router.get('/api/jobs/:jobId', async (req, res) => {
+  try {
+    const { jobId } = req.params
+    const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
+    const response = await axios.get(`${aiLayerUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+      timeout: 15000,
+      ...getAiForwardHeaders(req)
+    })
+    const job = response.data || {}
+    if (job.status === 'completed' && job.job_type === 'analyze' && job.result) {
+      const cachedMeta = jobMetaCache.get(jobId) || { workspaceId: job.workspace_id || getWorkspaceId(req) }
+      job.formatted = formatAnalysisPayload(job.result, cachedMeta)
+    }
+    if (job.status === 'completed' || job.status === 'failed') {
+      recordJobAudit({
+        jobId,
+        jobType: job.job_type || 'unknown',
+        workspaceId: job.workspace_id || getWorkspaceId(req),
+        status: job.status,
+        error: job.error || null
+      })
+    }
+    return res.json(job)
+  } catch (err) {
+    const statusCode = err.response?.status || 500
+    return res.status(statusCode).json({ error: err.response?.data?.detail || err.message || 'Failed to fetch job status' })
+  }
+})
+
+
+// Async Job SSE Streaming Proxy Endpoint
+router.get('/api/jobs/:jobId/stream', async (req, res) => {
+  const { jobId } = req.params
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
+  res.flushHeaders()
+
+  try {
+    const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
+    const response = await axios.get(`${aiLayerUrl}/api/jobs/${encodeURIComponent(jobId)}/stream`, {
+      responseType: 'stream',
+      timeout: 0,
+      ...getAiForwardHeaders(req)
+    })
+
+    let sseBuffer = ''
+    response.data.on('data', (chunk) => {
+      sseBuffer += chunk.toString('utf8')
+      const blocks = sseBuffer.split('\n\n')
+      sseBuffer = blocks.pop() || ''
+
+      for (const block of blocks) {
+        const trimmed = block.trim()
+        if (!trimmed.startsWith('data:')) {
+          res.write(`${block}\n\n`)
+          continue
+        }
+        const rawJson = trimmed.replace(/^data:\s*/, '')
+        try {
+          const evt = JSON.parse(rawJson)
+          if (evt.status === 'completed' && evt.job_type === 'analyze' && evt.result) {
+            const cachedMeta = jobMetaCache.get(jobId) || { workspaceId: evt.workspace_id || getWorkspaceId(req) }
+            evt.formatted = formatAnalysisPayload(evt.result, cachedMeta)
+          }
+          if (evt.status === 'completed' || evt.status === 'failed') {
+            recordJobAudit({
+              jobId,
+              jobType: evt.job_type || 'unknown',
+              workspaceId: evt.workspace_id || getWorkspaceId(req),
+              status: evt.status,
+              error: evt.error || null
+            })
+          }
+          res.write(`data: ${JSON.stringify(evt)}\n\n`)
+        } catch {
+          res.write(`${block}\n\n`)
+        }
+        if (res.flush) res.flush()
+      }
+    })
+
+    response.data.on('end', () => {
+      if (sseBuffer.trim()) {
+        res.write(`${sseBuffer}\n\n`)
+      }
+      res.end()
+    })
+
+    response.data.on('error', (err) => {
+      console.error('Job stream proxy error:', err.message)
+      res.write(`data: ${JSON.stringify({ job_id: jobId, status: 'failed', error: err.message })}\n\n`)
+      res.end()
+    })
+
+    req.on('close', () => {
+      response.data.destroy?.()
+    })
+  } catch (err) {
+    res.write(`data: ${JSON.stringify({ job_id: jobId, status: 'failed', error: err.response?.data?.detail || err.message || 'Job stream failed' })}\n\n`)
+    res.end()
   }
 })
 
@@ -405,12 +517,35 @@ router.post('/api/ml/:action', async (req, res) => {
       ? resolveWorkspaceConnection(workspaceId, body.db_config)
       : { dbType: 'sqlite', filename: getWorkspaceDbPath(workspaceId) }
 
+    const syncFlag = req.query?.sync === 'true' || body.sync === true
     const aiLayerUrl = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
     const response = await axios.post(
       `${aiLayerUrl}/api/ml/${action}`,
       { ...body, workspace_id: workspaceId, db_config: resolvedDb },
-      { timeout: 120000, ...getAiForwardHeaders(req) }
+      {
+        ...(syncFlag ? { params: { sync: 'true' } } : {}),
+        timeout: action === 'compare-algorithms' && !syncFlag ? 20000 : 120000,
+        ...getAiForwardHeaders(req)
+      }
     )
+
+    if (response.status === 202 || response.data?.async) {
+      const jobId = response.data.job_id
+      recordJobAudit({
+        jobId,
+        jobType: `ml:${action}`,
+        workspaceId,
+        status: response.data.status || 'queued',
+        backend: response.data.backend || '',
+        meta: { target_column: body.target_column, table_name: body.table_name }
+      })
+      return res.status(202).json({
+        ...response.data,
+        status_url: `/api/jobs/${jobId}`,
+        stream_url: `/api/jobs/${jobId}/stream`
+      })
+    }
+
     return res.json(response.data)
   } catch (error) {
     const detail = error.response?.data?.detail || error.message || 'Failed to process ML request with AI Layer'

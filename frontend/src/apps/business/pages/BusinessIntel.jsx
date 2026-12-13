@@ -14,19 +14,24 @@ import {
   Calendar,
   Pin,
   Pencil,
-  Trash2,
   ChevronLeft,
   ChevronRight,
   Check,
   X,
   Database,
   AlertCircle,
-  Loader2
+  Loader2,
+  Sparkles,
+  PlusCircle,
+  PinOff,
+  Bell,
+  Send
 } from 'lucide-react'
 import { apiGet, apiPost, buildApiUrl, buildApiHeaders } from '../../../shared/lib/apiClient'
-import { loadAnalysis } from '../../../shared/lib/analysisState'
+import { loadAnalysis, saveAnalysis } from '../../../shared/lib/analysisState'
 import { useBusinessFilters } from '../context/BusinessFilterContext'
 import BusinessChartRenderer, { formatChartValue } from '../components/BusinessChartRenderer'
+import KpiPackSelector from '../components/KpiPackSelector'
 import { exportChartToCsv, exportChartToPng, exportExecutivePdf } from '../utils/exportUtils'
 
 const DATE_PRESETS = [
@@ -48,6 +53,75 @@ const COMPARISON_MODES = [
   { value: 'yoy', label: 'Year-over-Year (YoY)' },
   { value: 'preceding', label: 'Preceding Period' }
 ]
+
+function computeDynamicKpisFromLoaded(analysis, activeCatalogSource) {
+  const precomputed = analysis?.customData?.dynamicKpis
+  if (Array.isArray(precomputed) && precomputed.length > 0) {
+    return precomputed.slice(0, 4).map((item, idx) => ({
+      id: item.id || `dynamic_kpi_${idx}`,
+      label: item.label || item.title || `Metric ${idx + 1}`,
+      value: item.value ?? item.numericValue ?? 0,
+      format:
+        item.format ||
+        (/(revenue|sales|amount|profit|price|cost|budget)/i.test(item.label || '') ? 'currency' : 'number')
+    }))
+  }
+
+  const profTables = activeCatalogSource?.profiling_summary?.tables || []
+  const sampleTables = analysis?.tables || analysis?.customData?.tables || []
+  const tables = profTables.length > 0 ? profTables : sampleTables
+  if (!Array.isArray(tables) || tables.length === 0) return []
+
+  const kpis = []
+  let totalRecords = 0
+  let bestMetric = null
+
+  for (const tbl of tables) {
+    const rows = tbl?.sampleRows || []
+    totalRecords += Number(tbl?.rowCount || tbl?.records || rows.length || 0)
+
+    if (!bestMetric && Array.isArray(tbl?.columns)) {
+      for (const col of tbl.columns) {
+        const colName = typeof col === 'string' ? col : col?.name
+        if (!colName || /(^id$|_id$|year|zip|postal)/i.test(colName)) continue
+        if (col?.stats?.avg !== undefined && col?.stats?.avg !== null) {
+          bestMetric = {
+            name: colName,
+            avg: Number(col.stats.avg),
+            sum: Number(col.stats.avg) * Math.max(1, Number(tbl.rowCount || tbl.records || 1))
+          }
+          break
+        }
+      }
+    }
+
+    if (!bestMetric && rows.length > 0) {
+      const keys = Object.keys(rows[0] || {}).filter((k) => !/(^id$|_id$|year|date|time)/i.test(k))
+      for (const k of keys) {
+        const nums = rows
+          .map((r) => Number(String(r?.[k] ?? '').replace(/[$,%\s]/g, '')))
+          .filter((v) => Number.isFinite(v))
+        if (nums.length >= Math.max(1, Math.floor(rows.length * 0.7))) {
+          const sum = nums.reduce((acc, v) => acc + v, 0)
+          bestMetric = { name: k, sum, avg: sum / nums.length }
+          break
+        }
+      }
+    }
+  }
+
+  const isCurr = (name) => /(revenue|sales|amount|profit|price|cost|budget|income)/i.test(name || '')
+  if (bestMetric) {
+    const fmt = isCurr(bestMetric.name) ? 'currency' : 'number'
+    const labelName = bestMetric.name.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase())
+    kpis.push({ id: 'dyn_total_metric', label: `Total ${labelName}`, value: bestMetric.sum, format: fmt })
+    kpis.push({ id: 'dyn_avg_metric', label: `Average ${labelName}`, value: bestMetric.avg, format: fmt })
+  }
+
+  kpis.push({ id: 'dyn_records', label: 'Total Records', value: totalRecords, format: 'number' })
+  kpis.push({ id: 'dyn_tables', label: 'Active Data Tables', value: tables.length, format: 'number' })
+  return kpis.slice(0, 4)
+}
 
 function ComparisonBadge({ cmp }) {
   if (!cmp) {
@@ -89,7 +163,7 @@ function ComparisonBadge({ cmp }) {
 }
 
 export default function BusinessIntel() {
-  const analysis = useMemo(() => loadAnalysis(), [])
+  const [analysis, setAnalysis] = useState(() => loadAnalysis())
   const {
     filters,
     activeConnectionId,
@@ -118,6 +192,34 @@ export default function BusinessIntel() {
   const [isExportingPdf, setIsExportingPdf] = useState(false)
   const [exportingChartId, setExportingChartId] = useState(null)
   const chartNodeRefs = useRef({}) // { [chartId]: { element, title } }
+
+  // AI & Manual Chart Studio state
+  const [studioPrompt, setStudioPrompt] = useState('')
+  const [studioTable, setStudioTable] = useState('')
+  const [studioXAxis, setStudioXAxis] = useState('')
+  const [studioYAxis, setStudioYAxis] = useState('')
+  const [studioAgg, setStudioAgg] = useState('sum')
+  const [studioChartType, setStudioChartType] = useState('bar')
+  const [studioGenerating, setStudioGenerating] = useState(false)
+  const [studioError, setStudioError] = useState(null)
+  const [studioChart, setStudioChart] = useState(null)
+  const [studioRowsCache, setStudioRowsCache] = useState({})
+  const [pinBusyId, setPinBusyId] = useState(null)
+  const [appliedPackResult, setAppliedPackResult] = useState(null)
+
+  // Scheduled Briefing Digest state
+  const [showBriefingPanel, setShowBriefingPanel] = useState(false)
+  const [briefingConfig, setBriefingConfig] = useState({
+    enabled: false,
+    frequency: 'weekly',
+    channel: 'email',
+    destination: '',
+    sendTime: '08:30',
+    includeKpis: true,
+    includeTrends: true
+  })
+  const [briefingSaving, setBriefingSaving] = useState(false)
+  const [briefingPreview, setBriefingPreview] = useState(null)
 
   const registerChartRef = useCallback((id, title) => (el) => {
     if (el) {
@@ -162,6 +264,319 @@ export default function BusinessIntel() {
     fetchDashboard()
   }, [fetchDashboard])
 
+  useEffect(() => {
+    setAppliedPackResult(null)
+  }, [activeSourceId, filters.tableName])
+
+  useEffect(() => {
+    apiGet('/api/business/briefings/config')
+      .then((res) => {
+        if (res.data?.config) setBriefingConfig(res.data.config)
+      })
+      .catch(() => {})
+  }, [])
+
+  const handleSaveBriefing = async (e) => {
+    e.preventDefault()
+    setBriefingSaving(true)
+    try {
+      const res = await apiPost('/api/business/briefings/config', briefingConfig)
+      if (!res.data?.success) throw new Error(res.data?.error || 'Could not save briefing schedule')
+      setBriefingConfig(res.data.config)
+      setExportStatus({
+        type: 'success',
+        text: `Saved ${res.data.config.frequency} ${res.data.config.channel} briefing schedule.`
+      })
+    } catch (err) {
+      setExportStatus({
+        type: 'error',
+        text: err.response?.data?.error || err.message || 'Failed to save schedule.'
+      })
+    } finally {
+      setBriefingSaving(false)
+    }
+  }
+
+  const handlePreviewBriefing = async () => {
+    setBriefingSaving(true)
+    try {
+      const res = await apiPost('/api/business/briefings/preview', {})
+      if (res.data?.success) {
+        setBriefingPreview(res.data)
+        if (res.data.config) setBriefingConfig(res.data.config)
+      }
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.response?.data?.error || err.message })
+    } finally {
+      setBriefingSaving(false)
+    }
+  }
+
+  const activeCatalogSource = useMemo(() => {
+    const connected = catalogSources.filter((s) => s.connection_status === 'connected')
+    return connected.find((s) => s.sourceId === activeSourceId) || connected[0] || null
+  }, [catalogSources, activeSourceId])
+
+  // Build available tables & columns for the AI & Manual Chart Studio
+  const studioTablesMeta = useMemo(() => {
+    const byName = new Map()
+    const addTbl = (t) => {
+      const name = t?.tableName || t?.name
+      if (!name) return
+      const existing = byName.get(name) || { name, columns: [], sampleRows: [] }
+      const rawCols = Array.isArray(t.columns) ? t.columns : []
+      const cols = rawCols.map((c) =>
+        typeof c === 'string'
+          ? { name: c, semanticType: '' }
+          : { name: c.name, semanticType: c.semanticType || c.type || '' }
+      )
+      const rows = Array.isArray(t.sampleRows) && t.sampleRows.length > 0 ? t.sampleRows : existing.sampleRows
+      byName.set(name, {
+        name,
+        columns: cols.length > 0 ? cols : existing.columns,
+        sampleRows: rows
+      })
+    }
+
+    ;(activeCatalogSource?.schema_metadata?.tables || []).forEach(addTbl)
+    ;(activeCatalogSource?.profiling_summary?.tables || []).forEach(addTbl)
+    ;(analysis?.tables || analysis?.customData?.tables || []).forEach(addTbl)
+    ;(dashboard?.tables || []).forEach(addTbl)
+
+    return Array.from(byName.values()).map((t) => {
+      if (t.columns.length === 0 && t.sampleRows.length > 0) {
+        return {
+          ...t,
+          columns: Object.keys(t.sampleRows[0] || {}).map((name) => ({ name, semanticType: '' }))
+        }
+      }
+      return t
+    })
+  }, [activeCatalogSource, analysis, dashboard?.tables])
+
+  useEffect(() => {
+    const preferred = dashboard?.activeTable || studioTablesMeta[0]?.name || ''
+    if (preferred && (!studioTable || !studioTablesMeta.some((t) => t.name === studioTable))) {
+      setStudioTable(preferred)
+    }
+  }, [dashboard?.activeTable, studioTablesMeta, studioTable])
+
+  const selectedStudioTableMeta = useMemo(
+    () => studioTablesMeta.find((t) => t.name === studioTable) || studioTablesMeta[0] || null,
+    [studioTablesMeta, studioTable]
+  )
+
+  const studioColumnOptions = useMemo(() => {
+    const cols = selectedStudioTableMeta?.columns || []
+    return cols.filter((c) => c?.name && !/(^id$|_id$)/i.test(c.name))
+  }, [selectedStudioTableMeta])
+
+  useEffect(() => {
+    if (studioColumnOptions.length === 0) return
+    const names = studioColumnOptions.map((c) => c.name)
+    if (!studioXAxis || !names.includes(studioXAxis)) {
+      const preferredX =
+        names.find((n) => /(category|region|segment|month|date|channel|product|country|type)/i.test(n)) || names[0]
+      setStudioXAxis(preferredX || '')
+    }
+    if (!studioYAxis || (studioYAxis !== 'count' && !names.includes(studioYAxis))) {
+      const preferredY =
+        names.find((n) => /(revenue|sales|amount|profit|price|cost|total|units|quantity)/i.test(n)) ||
+        names.find((n) => n !== studioXAxis) ||
+        'count'
+      setStudioYAxis(preferredY || 'count')
+    }
+  }, [studioColumnOptions, studioXAxis, studioYAxis])
+
+  const loadStudioSampleRows = useCallback(
+    async (tblName) => {
+      if (!tblName) return []
+      if (Array.isArray(studioRowsCache[tblName]) && studioRowsCache[tblName].length > 0) {
+        return studioRowsCache[tblName]
+      }
+      const localRows = selectedStudioTableMeta?.sampleRows || []
+      const srcId = activeCatalogSource?.sourceId || activeSourceId || dashboard?.source?.sourceId
+      if (localRows.length >= 25 || !srcId) {
+        if (localRows.length > 0) {
+          setStudioRowsCache((prev) => ({ ...prev, [tblName]: localRows }))
+        }
+        return localRows
+      }
+      try {
+        const res = await apiGet(
+          `/api/business/catalog/${srcId}/preview?table=${encodeURIComponent(tblName)}&limit=500`
+        )
+        const fetched = res.data?.rows || localRows
+        setStudioRowsCache((prev) => ({ ...prev, [tblName]: fetched }))
+        return fetched
+      } catch {
+        return localRows
+      }
+    },
+    [studioRowsCache, selectedStudioTableMeta, activeCatalogSource, activeSourceId, dashboard?.source?.sourceId]
+  )
+
+  const handleGenerateStudioChart = async (mode = 'manual') => {
+    if (studioGenerating) return
+    const targetTableName = selectedStudioTableMeta?.name || dashboard?.activeTable || ''
+    if (!targetTableName) {
+      setStudioError('Connect a data source first to create custom visualizations.')
+      return
+    }
+    if (mode === 'ai' && !studioPrompt.trim()) {
+      setStudioError('Describe the chart you want (for example: "Monthly revenue by category").')
+      return
+    }
+
+    setStudioGenerating(true)
+    setStudioError(null)
+    try {
+      const rows = await loadStudioSampleRows(targetTableName)
+      const colsPayload = (selectedStudioTableMeta?.columns || []).map((c) => c.name)
+      const payload =
+        mode === 'ai'
+          ? {
+              prompt: studioPrompt.trim(),
+              data: rows,
+              columns: colsPayload
+            }
+          : {
+              xAxis: studioXAxis,
+              yAxis: studioYAxis === 'count' ? '' : studioYAxis,
+              aggregation: studioYAxis === 'count' ? 'count' : studioAgg,
+              chartType: studioChartType,
+              data: rows,
+              columns: colsPayload
+            }
+
+      const res = await apiPost('/api/generate-chart', payload, { timeout: 30000 })
+      const generated = res.data?.chart
+      if (!generated) {
+        throw new Error(res.data?.error || 'Could not generate visualization for the selected fields.')
+      }
+
+      const isCurrency = /(revenue|sales|amount|profit|price|cost|budget|income)/i.test(
+        generated.yAxis || generated.title || ''
+      )
+      const metricLabel =
+        generated.yAxis && generated.aggregation !== 'count'
+          ? `${String(generated.aggregation || 'sum').toUpperCase()} of ${generated.yAxis.replace(/_/g, ' ')}`
+          : 'Record Count'
+
+      setStudioChart({
+        id: generated.id || `studio_${Date.now()}`,
+        title: generated.title || 'Custom Visualization',
+        type: generated.type || studioChartType || 'bar',
+        xKey: 'name',
+        series: [{ dataKey: 'value', label: metricLabel }],
+        valueFormat: isCurrency ? 'currency' : 'number',
+        data: Array.isArray(generated.data) ? generated.data : [],
+        xAxis: generated.xAxis || studioXAxis,
+        yAxis: generated.yAxis || studioYAxis,
+        aggregation: generated.aggregation || studioAgg,
+        tableName: targetTableName
+      })
+    } catch (err) {
+      setStudioError(err.response?.data?.error || err.message || 'Unable to generate chart.')
+    } finally {
+      setStudioGenerating(false)
+    }
+  }
+
+  const pinnedCharts = useMemo(() => {
+    const backendPins = Array.isArray(dashboard?.pinnedCharts) ? dashboard.pinnedCharts : []
+    const localPins = Array.isArray(analysis?.pinnedCharts) ? analysis.pinnedCharts : []
+    const seenTitles = new Set(backendPins.map((p) => String(p.title || '').trim().toLowerCase()))
+    const extraLocal = localPins.filter(
+      (lp) => lp && !seenTitles.has(String(lp.title || '').trim().toLowerCase())
+    )
+    return [...backendPins, ...extraLocal]
+  }, [dashboard?.pinnedCharts, analysis?.pinnedCharts])
+
+  const findExistingPinForChart = useCallback(
+    (chartObj) => {
+      if (!chartObj) return null
+      const normTitle = String(chartObj.title || '').trim().toLowerCase()
+      return pinnedCharts.find(
+        (p) =>
+          (chartObj.pinnedId && p.id === chartObj.pinnedId) ||
+          (normTitle && String(p.title || '').trim().toLowerCase() === normTitle)
+      )
+    },
+    [pinnedCharts]
+  )
+
+  const syncLocalAnalysisPin = useCallback((action, chartObj) => {
+    try {
+      const latest = loadAnalysis()
+      const existing = Array.isArray(latest.pinnedCharts) ? latest.pinnedCharts : []
+      const normTitle = String(chartObj?.title || '').trim().toLowerCase()
+      if (action === 'remove') {
+        const next = existing.filter(
+          (p) => p.id !== chartObj?.id && String(p.title || '').trim().toLowerCase() !== normTitle
+        )
+        saveAnalysis({ ...latest, pinnedCharts: next })
+      } else {
+        const spec = {
+          id: chartObj.id || `pin_${Date.now()}`,
+          title: chartObj.title || 'Executive Chart',
+          type: chartObj.type || 'bar',
+          chartType: chartObj.type || 'bar',
+          xKey: chartObj.xKey || 'name',
+          series: chartObj.series || [{ dataKey: 'value', label: 'Value' }],
+          valueFormat: chartObj.valueFormat || 'number',
+          aggregation: chartObj.aggregation || 'sum',
+          data: chartObj.data || [],
+          isCustomPin: true,
+          pinnedAt: new Date().toISOString()
+        }
+        const filtered = existing.filter((p) => String(p.title || '').trim().toLowerCase() !== normTitle)
+        saveAnalysis({ ...latest, pinnedCharts: [spec, ...filtered].slice(0, 24) })
+      }
+      setAnalysis(loadAnalysis())
+    } catch {}
+  }, [])
+
+  const handleTogglePinChart = async (chartObj) => {
+    if (!chartObj || pinBusyId) return
+    const existingPin = findExistingPinForChart(chartObj)
+    const busyKey = chartObj.id || chartObj.title
+    setPinBusyId(busyKey)
+    try {
+      if (existingPin) {
+        syncLocalAnalysisPin('remove', existingPin)
+        if (existingPin.isPersistedPin) {
+          const headers = buildApiHeaders()
+          await fetch(buildApiUrl(`/api/business/pinned-charts/${existingPin.id}`), {
+            method: 'DELETE',
+            headers
+          }).catch(() => {})
+        }
+        setExportStatus({ type: 'success', text: `Unpinned "${existingPin.title}" from Dashboard.` })
+      } else {
+        syncLocalAnalysisPin('add', chartObj)
+        await apiPost('/api/business/pinned-charts', {
+          datasetKey: analysis.datasetKey || analysis.dataset || activeCatalogSource?.sourceName || 'Business Workspace',
+          connectionId: activeConnectionId || dashboard?.source?.connectionId || null,
+          title: chartObj.title || 'Executive Chart',
+          chartType: chartObj.type || 'bar',
+          xKey: chartObj.xKey || 'name',
+          series: chartObj.series || [{ dataKey: 'value', label: 'Value' }],
+          aggregation: chartObj.aggregation || 'sum',
+          sqlQuery: null,
+          filters: filters || {},
+          data: chartObj.data || []
+        }).catch(() => {})
+        setExportStatus({ type: 'success', text: `Pinned "${chartObj.title}" to Dashboard.` })
+      }
+      await fetchDashboard()
+    } catch (err) {
+      setExportStatus({ type: 'error', text: err.response?.data?.error || err.message || 'Pin action failed.' })
+    } finally {
+      setPinBusyId(null)
+    }
+  }
+
   // ─── Pinned Charts Actions ────────────────────────────────────────────────
 
   const handleRenamePin = async (pinId) => {
@@ -197,12 +612,16 @@ export default function BusinessIntel() {
 
   const handleDeletePin = async (pinId) => {
     try {
-      const headers = buildApiHeaders()
-      const resp = await fetch(buildApiUrl(`/api/business/pinned-charts/${pinId}`), {
-        method: 'DELETE',
-        headers
-      })
-      if (!resp.ok) throw new Error('Delete failed')
+      const targetPin = pinnedCharts.find((p) => p.id === pinId) || { id: pinId }
+      syncLocalAnalysisPin('remove', targetPin)
+      if (targetPin.isPersistedPin) {
+        const headers = buildApiHeaders()
+        const resp = await fetch(buildApiUrl(`/api/business/pinned-charts/${pinId}`), {
+          method: 'DELETE',
+          headers
+        })
+        if (!resp.ok) throw new Error('Delete failed')
+      }
       await fetchDashboard()
     } catch (err) {
       setExportStatus({ type: 'error', text: err.message })
@@ -264,7 +683,11 @@ export default function BusinessIntel() {
     setExportStatus(null)
     try {
       const orderedChartNodes = []
-      for (const c of dashboard?.charts || []) {
+      if (studioChart) {
+        const studioEntry = chartNodeRefs.current[studioChart.id]
+        if (studioEntry?.element) orderedChartNodes.push(studioEntry)
+      }
+      for (const c of charts || []) {
         const refEntry = chartNodeRefs.current[c.id]
         if (refEntry?.element) orderedChartNodes.push(refEntry)
       }
@@ -275,15 +698,17 @@ export default function BusinessIntel() {
 
       const filename = await exportExecutivePdf({
         workspaceName: 'DBSense Business Intelligence',
-        datasetName: analysis.dataset || dashboard?.activeTable || 'Active Business Dataset',
+        datasetName:
+          activeCatalogSource?.sourceName || analysis.dataset || dashboard?.activeTable || 'Active Business Dataset',
         periodLabel: dashboard?.resolvedFilters?.periodLabel || 'All Available Dates',
         activeFilters: filters,
-        kpis: dashboard?.kpis || [],
+        kpis: kpis || [],
         chartNodes: orderedChartNodes,
         insights: analysis.insights || [],
-        sourceLabel: dashboard?.source?.connectionName || dashboard?.source?.dialect || 'Workspace SQLite'
+        sourceLabel:
+          dashboard?.source?.sourceName || dashboard?.source?.connectionName || 'Connected Business Workspace'
       })
-      setExportStatus({ type: 'success', text: `Generated Executive PDF Report: ${filename}` })
+      setExportStatus({ type: 'success', text: `Generated Executive Snapshot (PDF): ${filename}` })
       apiPost('/api/business/exports/log', { exportType: 'pdf', targetName: filename, filters }).catch(() => {})
     } catch (err) {
       setExportStatus({ type: 'error', text: err.message || 'PDF generation failed.' })
@@ -293,9 +718,18 @@ export default function BusinessIntel() {
   }
 
   const schemaMeta = dashboard?.schemaMeta || { dateColumns: [], filterDimensions: [], datasetBounds: {} }
-  const kpis = dashboard?.kpis || []
-  const charts = dashboard?.charts || []
-  const pinnedCharts = dashboard?.pinnedCharts || []
+  const dynamicKpisFallback = useMemo(
+    () => computeDynamicKpisFromLoaded(analysis, activeCatalogSource),
+    [analysis, activeCatalogSource]
+  )
+  const kpis =
+    appliedPackResult?.kpis?.length > 0
+      ? appliedPackResult.kpis
+      : dashboard?.kpis && dashboard.kpis.length > 0
+      ? dashboard.kpis
+      : dynamicKpisFallback
+  const charts =
+    appliedPackResult?.charts?.length > 0 ? appliedPackResult.charts : dashboard?.charts || []
 
   return (
     <div className="p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
@@ -304,10 +738,10 @@ export default function BusinessIntel() {
         <div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
             <span className="text-primary font-bold uppercase tracking-wider">DBSense Business BI</span>
-            {dashboard?.source?.dialect && (
+            {(dashboard?.source?.sourceName || dashboard?.source?.connectionName || activeCatalogSource?.sourceName) && (
               <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-gray-300 flex items-center gap-1">
                 <Database className="w-3 h-3 text-sky-400" />
-                {dashboard.source.sourceName || dashboard.source.connectionName || dashboard.source.dialect}
+                {dashboard?.source?.sourceName || dashboard?.source?.connectionName || activeCatalogSource?.sourceName}
               </span>
             )}
             {catalogSources.filter((s) => s.connection_status === 'connected').length > 1 && (
@@ -334,6 +768,14 @@ export default function BusinessIntel() {
 
         <div className="flex flex-wrap items-center gap-3">
           <button
+            type="button"
+            onClick={() => setShowBriefingPanel((v) => !v)}
+            className="button-secondary px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5"
+          >
+            <Bell className={`w-3.5 h-3.5 ${briefingConfig.enabled ? 'text-emerald-400' : 'text-primary'}`} />
+            Scheduled Briefing {briefingConfig.enabled ? '• Active' : ''}
+          </button>
+          <button
             onClick={fetchDashboard}
             disabled={loading}
             className="button-secondary px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5"
@@ -342,11 +784,11 @@ export default function BusinessIntel() {
           </button>
           <button
             onClick={handleExportPdf}
-            disabled={isExportingPdf || loading || (kpis.length === 0 && charts.length === 0 && pinnedCharts.length === 0)}
+            disabled={isExportingPdf || loading || (kpis.length === 0 && charts.length === 0 && pinnedCharts.length === 0 && !studioChart)}
             className="button-primary px-4 py-2 text-xs font-bold flex items-center gap-2 disabled:opacity-50"
           >
             {isExportingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
-            {isExportingPdf ? 'Building PDF...' : 'Download Executive Report (PDF)'}
+            {isExportingPdf ? 'Creating Snapshot...' : 'Download Executive Snapshot (PDF)'}
           </button>
         </div>
       </div>
@@ -371,6 +813,126 @@ export default function BusinessIntel() {
           <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
           <span>{error}</span>
         </div>
+      )}
+
+      {/* Scheduled Executive Briefing Digest Config */}
+      {showBriefingPanel && (
+        <form onSubmit={handleSaveBriefing} className="card p-5 border border-primary/30 bg-dark-900/75 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <Bell className="w-4 h-4 text-primary" /> Scheduled Briefing Digest (Slack / Email)
+              </h2>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Configure an automated daily or weekly executive KPI &amp; trend summary for Slack or Email.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={briefingConfig.enabled}
+                onChange={(e) => setBriefingConfig((p) => ({ ...p, enabled: e.target.checked }))}
+              />
+              Enable Schedule
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Cadence</label>
+              <select
+                value={briefingConfig.frequency}
+                onChange={(e) => setBriefingConfig((p) => ({ ...p, frequency: e.target.value }))}
+                className="w-full bg-dark-800 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="daily">Daily Digest</option>
+                <option value="weekly">Weekly Digest (Monday)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Delivery Channel</label>
+              <select
+                value={briefingConfig.channel}
+                onChange={(e) => setBriefingConfig((p) => ({ ...p, channel: e.target.value }))}
+                className="w-full bg-dark-800 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="email">Email Digest</option>
+                <option value="slack">Slack Channel / Webhook</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">
+                {briefingConfig.channel === 'slack' ? 'Slack Channel or Webhook' : 'Recipient Email'}
+              </label>
+              <input
+                type="text"
+                value={briefingConfig.destination}
+                onChange={(e) => setBriefingConfig((p) => ({ ...p, destination: e.target.value }))}
+                placeholder={briefingConfig.channel === 'slack' ? '#exec-kpis or https://hooks.slack.com/...' : 'founder@company.com'}
+                className="w-full bg-dark-800 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Send Time (Local)</label>
+              <input
+                type="time"
+                value={briefingConfig.sendTime}
+                onChange={(e) => setBriefingConfig((p) => ({ ...p, sendTime: e.target.value }))}
+                className="w-full bg-dark-800 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-gray-300">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={briefingConfig.includeKpis}
+                  onChange={(e) => setBriefingConfig((p) => ({ ...p, includeKpis: e.target.checked }))}
+                />
+                Include KPI Scorecard
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={briefingConfig.includeTrends}
+                  onChange={(e) => setBriefingConfig((p) => ({ ...p, includeTrends: e.target.checked }))}
+                />
+                Include Market &amp; Anomaly Highlights
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePreviewBriefing}
+                disabled={briefingSaving}
+                className="button-secondary px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Send className="w-3.5 h-3.5" /> Preview Digest
+              </button>
+              <button
+                type="submit"
+                disabled={briefingSaving}
+                className="button-primary px-4 py-1.5 text-xs font-bold flex items-center gap-1.5"
+              >
+                {briefingSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Save Schedule
+              </button>
+            </div>
+          </div>
+
+          {briefingPreview && (
+            <div className="p-3 rounded-lg bg-dark-800/70 border border-white/10 text-xs space-y-1.5">
+              <div className="text-[11px] font-semibold text-amber-400">{briefingPreview.notice}</div>
+              <pre className="whitespace-pre-wrap text-gray-200 font-mono text-[11px]">{briefingPreview.digestText}</pre>
+            </div>
+          )}
+        </form>
       )}
 
       {/* Global Cross-Filter Bar */}
@@ -554,6 +1116,29 @@ export default function BusinessIntel() {
         </div>
       )}
 
+      {/* Quick-Start Industry KPI Packs */}
+      {(!dashboard?.emptyDatabase || studioTablesMeta.length > 0) && (
+        <KpiPackSelector
+          tableName={selectedStudioTableMeta?.name || dashboard?.activeTable || ''}
+          columns={selectedStudioTableMeta?.columns || []}
+          sampleRows={
+            studioRowsCache[selectedStudioTableMeta?.name] || selectedStudioTableMeta?.sampleRows || []
+          }
+          sourceId={activeCatalogSource?.sourceId || activeSourceId || dashboard?.source?.sourceId || null}
+          connectionId={activeConnectionId || analysis.dbConfig?.connectionId || null}
+          dbConfig={analysis.dbConfig || null}
+          appliedPack={appliedPackResult}
+          onApplyPack={(packRes) => {
+            setAppliedPackResult(packRes)
+            setExportStatus({
+              type: 'success',
+              text: `Applied ${packRes.pack?.name} KPI Pack (${packRes.rowCount || 0} rows analyzed)`
+            })
+          }}
+          onClearPack={() => setAppliedPackResult(null)}
+        />
+      )}
+
       {/* KPI Cards Grid with MoM / YoY Badges */}
       {loading && kpis.length === 0 ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -590,6 +1175,194 @@ export default function BusinessIntel() {
         )
       )}
 
+      {/* AI & Manual Chart Studio */}
+      {studioTablesMeta.length > 0 && (
+        <div className="card p-5 border border-white/10 bg-dark-900/70 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-primary" /> AI &amp; Manual Chart Studio
+              </h2>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Ask for a chart in plain English or pick your table, axes, summary calculation, and chart layout.
+              </p>
+            </div>
+          </div>
+
+          {/* Plain-English AI Builder Row */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleGenerateStudioChart('ai')
+            }}
+            className="flex flex-col sm:flex-row gap-2.5"
+          >
+            <input
+              type="text"
+              value={studioPrompt}
+              onChange={(e) => setStudioPrompt(e.target.value)}
+              placeholder='Ask in plain English (e.g. "Monthly revenue by category" or "Top regions by sales")'
+              className="flex-1 bg-dark-800/60 border border-white/15 rounded-lg px-3.5 py-2.5 text-xs text-white placeholder-gray-400 focus:outline-none focus:border-primary"
+            />
+            <button
+              type="submit"
+              disabled={studioGenerating || !studioPrompt.trim()}
+              className="button-primary px-4 py-2.5 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
+            >
+              {studioGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              Generate with AI
+            </button>
+          </form>
+
+          {/* Manual Axis & Aggregation Controls */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end text-xs pt-2 border-t border-white/10">
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Table</label>
+              <select
+                value={studioTable}
+                onChange={(e) => setStudioTable(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                {studioTablesMeta.map((t) => (
+                  <option key={t.name} value={t.name}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">X-Axis (Group By)</label>
+              <select
+                value={studioXAxis}
+                onChange={(e) => setStudioXAxis(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                {studioColumnOptions.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Y-Axis (Metric)</label>
+              <select
+                value={studioYAxis}
+                onChange={(e) => setStudioYAxis(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="count">Record Count</option>
+                {studioColumnOptions.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Aggregation</label>
+              <select
+                value={studioYAxis === 'count' ? 'count' : studioAgg}
+                onChange={(e) => setStudioAgg(e.target.value)}
+                disabled={studioYAxis === 'count'}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white disabled:opacity-50"
+              >
+                <option value="sum">SUM (Total)</option>
+                <option value="avg">AVG (Average)</option>
+                <option value="count">COUNT (Records)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Chart Type</label>
+              <select
+                value={studioChartType}
+                onChange={(e) => setStudioChartType(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="bar">Bar Chart</option>
+                <option value="line">Line Chart</option>
+                <option value="area">Area Chart</option>
+                <option value="pie">Pie Chart</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handleGenerateStudioChart('manual')}
+              disabled={studioGenerating || studioColumnOptions.length === 0}
+              className="button-secondary px-3.5 py-2 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <PlusCircle className="w-3.5 h-3.5 text-primary" />
+              Build Chart
+            </button>
+          </div>
+
+          {studioError && (
+            <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-400 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{studioError}</span>
+            </div>
+          )}
+
+          {studioChart && (
+            <div
+              ref={registerChartRef(studioChart.id, studioChart.title)}
+              className="p-4 rounded-xl bg-dark-800/40 border border-primary/25 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">{studioChart.title}</h3>
+                  <p className="text-[11px] text-gray-400">
+                    Table: {studioChart.tableName} • {studioChart.data?.length || 0} groups
+                  </p>
+                </div>
+                <div data-export-ignore="true" className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleTogglePinChart(studioChart)}
+                    disabled={pinBusyId === studioChart.id}
+                    className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1 border transition-colors ${
+                      findExistingPinForChart(studioChart)
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 hover:bg-red-500/15 hover:border-red-500/40 hover:text-red-400'
+                        : 'bg-primary text-white border-primary hover:bg-red-700'
+                    }`}
+                  >
+                    {findExistingPinForChart(studioChart) ? (
+                      <>
+                        <PinOff className="w-3 h-3" /> Unpin
+                      </>
+                    ) : (
+                      <>
+                        <Pin className="w-3 h-3" /> Pin to Dashboard
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportPng(studioChart.id, studioChart.title)}
+                    className="px-2 py-1 rounded bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-gray-300 flex items-center gap-1"
+                  >
+                    <ImageIcon className="w-3 h-3" /> PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportCsv(studioChart)}
+                    className="px-2 py-1 rounded bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-gray-300 flex items-center gap-1"
+                  >
+                    <FileSpreadsheet className="w-3 h-3" /> CSV
+                  </button>
+                </div>
+              </div>
+              <BusinessChartRenderer chart={studioChart} height={270} />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Filtered BI Charts Grid */}
       {charts.length > 0 && (
         <div className="space-y-4">
@@ -605,12 +1378,32 @@ export default function BusinessIntel() {
                   <div>
                     <h3 className="text-sm font-bold text-white">{chart.title}</h3>
                     <p className="text-[11px] text-gray-400">
-                      {dashboard?.resolvedFilters?.periodLabel || 'Filtered Database View'} • {chart.data?.length || 0} groups
+                      {dashboard?.resolvedFilters?.periodLabel || 'Filtered Live View'} • {chart.data?.length || 0} groups
                     </p>
                   </div>
 
-                  {/* Per-Chart Export Menu (excluded from PNG screenshot via data-export-ignore) */}
+                  {/* Pin / Unpin & Per-Chart Export Menu (excluded from PNG screenshot via data-export-ignore) */}
                   <div data-export-ignore="true" className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() => handleTogglePinChart(chart)}
+                      disabled={pinBusyId === chart.id}
+                      title={findExistingPinForChart(chart) ? 'Unpin from Dashboard' : 'Pin to Dashboard'}
+                      className={`px-2 py-1 rounded border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                        findExistingPinForChart(chart)
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 hover:bg-red-500/15 hover:border-red-500/40 hover:text-red-400'
+                          : 'bg-white/5 hover:bg-primary/20 border-white/10 text-gray-300 hover:text-primary'
+                      }`}
+                    >
+                      {findExistingPinForChart(chart) ? (
+                        <>
+                          <PinOff className="w-3 h-3" /> Unpin
+                        </>
+                      ) : (
+                        <>
+                          <Pin className="w-3 h-3" /> Pin
+                        </>
+                      )}
+                    </button>
                     <button
                       onClick={() => handleExportPng(chart.id, chart.title)}
                       disabled={exportingChartId === chart.id || !chart.data?.length}
@@ -642,20 +1435,20 @@ export default function BusinessIntel() {
         <div className="flex items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-white flex items-center gap-2">
-              <Pin className="w-4 h-4 text-primary" /> Pinned Copilot Visualizations ({pinnedCharts.length})
+              <Pin className="w-4 h-4 text-primary" /> Pinned Executive Visualizations ({pinnedCharts.length})
             </h2>
             <p className="text-xs text-gray-400">
-              Charts pinned from AI Data Assistant persist across refreshes and sessions.
+              Charts pinned from the Studio or AI Data Assistant persist across refreshes and sessions.
             </p>
           </div>
           <Link to="/rag-knowledge" className="button-secondary px-3 py-1.5 text-xs font-semibold">
-            + Ask Copilot &amp; Pin
+            + Ask AI Assistant &amp; Pin
           </Link>
         </div>
 
         {pinnedCharts.length === 0 ? (
           <div className="card p-6 border border-dashed border-white/15 bg-dark-900/50 text-center text-xs text-gray-400">
-            No pinned charts yet. Ask a visual question in{' '}
+            No pinned charts yet. Create one in the Chart Studio above or ask a question in{' '}
             <Link to="/rag-knowledge" className="text-primary underline">
               AI Data Assistant
             </Link>{' '}
@@ -717,7 +1510,7 @@ export default function BusinessIntel() {
                     <button
                       onClick={() => handleRefreshPin(pin.id)}
                       disabled={refreshingPinId === pin.id}
-                      title="Refresh chart from database"
+                      title="Refresh chart data"
                       className="p-1 rounded bg-white/5 hover:bg-white/15 text-gray-300"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${refreshingPinId === pin.id ? 'animate-spin' : ''}`} />
@@ -748,10 +1541,10 @@ export default function BusinessIntel() {
                     </button>
                     <button
                       onClick={() => handleDeletePin(pin.id)}
-                      title="Remove pinned chart"
-                      className="p-1 rounded bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400"
+                      title="Unpin chart"
+                      className="px-1.5 py-1 rounded bg-white/5 hover:bg-red-500/20 text-[10px] font-semibold text-gray-400 hover:text-red-400 flex items-center gap-0.5"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <PinOff className="w-3 h-3" /> Unpin
                     </button>
                   </div>
                 </div>

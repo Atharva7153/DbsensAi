@@ -1,0 +1,185 @@
+name: dbsense-platform
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dbsense}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dbsense_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-dbsense_meta}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dbsense} -d ${POSTGRES_DB:-dbsense_meta}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+
+  ollama-model-pull:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen3:8b}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$LOCAL_LLM_MODEL\""]
+
+  ai-api:
+    build:
+      context: .
+      dockerfile: ai-layer/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: 8000
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      JOB_QUEUE_MODE: ${JOB_QUEUE_MODE:-auto}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      USE_LOCAL_LLM: ${USE_LOCAL_LLM:-false}
+      CUSTOM_AI_API_URL: ${CUSTOM_AI_API_URL:-http://ollama:11434/v1}
+      CUSTOM_AI_API_KEY: ${CUSTOM_AI_API_KEY:-ollama}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen3:8b}
+    volumes:
+      - workspaces_data:/app/backend/workspaces
+      - chroma_data:/app/ai-layer/chroma_db
+    ports:
+      - "${AI_LAYER_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  ai-worker:
+    build:
+      context: .
+      dockerfile: ai-layer/Dockerfile
+    restart: unless-stopped
+    command: ["celery", "-A", "worker.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      USE_LOCAL_LLM: ${USE_LOCAL_LLM:-false}
+      CUSTOM_AI_API_URL: ${CUSTOM_AI_API_URL:-http://ollama:11434/v1}
+      CUSTOM_AI_API_KEY: ${CUSTOM_AI_API_KEY:-ollama}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen3:8b}
+    volumes:
+      - workspaces_data:/app/backend/workspaces
+      - chroma_data:/app/ai-layer/chroma_db
+
+  backend-gateway:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ai-api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 5001
+      AI_LAYER_URL: http://ai-api:8000
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-dbsense}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dbsense_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-dbsense_meta}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-dbsense}:${POSTGRES_PASSWORD:-dbsense_secret}@postgres:5432/${POSTGRES_DB:-dbsense_meta}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      USE_LOCAL_LLM: ${USE_LOCAL_LLM:-false}
+      CUSTOM_AI_API_URL: ${CUSTOM_AI_API_URL:-http://ollama:11434/v1}
+      CUSTOM_AI_API_KEY: ${CUSTOM_AI_API_KEY:-ollama}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen3:8b}
+    volumes:
+      - workspaces_data:/app/backend/workspaces
+    ports:
+      - "${BACKEND_PORT:-5001}:5001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:5001/ping"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  frontend-business:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        BUILD_MODE: business
+    restart: unless-stopped
+    depends_on:
+      backend-gateway:
+        condition: service_healthy
+    ports:
+      - "${BUSINESS_FRONTEND_PORT:-3001}:80"
+
+  frontend-ai:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        BUILD_MODE: ai
+    restart: unless-stopped
+    depends_on:
+      backend-gateway:
+        condition: service_healthy
+    ports:
+      - "${AI_FRONTEND_PORT:-3002}:80"
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_data:
+  workspaces_data:
+  chroma_data:

@@ -5,24 +5,33 @@
  */
 import express from 'express'
 import axios from 'axios'
+import { checkPostgresHealth } from '../config/postgres.js'
 
 const router = express.Router()
 
 // Health check endpoint for internal diagnostics / dashboard status
 router.get('/api/health', async (req, res) => {
   let aiLayerStatus = 'offline';
+  let queueBackend = 'unknown';
   try {
     let aiLayerUrl = (process.env.AI_LAYER_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
     const response = await axios.get(`${aiLayerUrl}/health`, { timeout: 4000 });
-    if (response.status === 200) aiLayerStatus = 'online';
+    if (response.status === 200) {
+      aiLayerStatus = 'online';
+      queueBackend = response.data?.queue_backend || 'unknown';
+    }
   } catch (err) {
     console.error('AI layer health check failed:', err.message);
   }
+
+  const postgresStatus = await checkPostgresHealth();
 
   res.json({
     status: 'ok',
     backend: 'online',
     aiLayer: aiLayerStatus,
+    queueBackend,
+    postgres: postgresStatus,
     timestamp: new Date().toISOString(),
     service: 'DBSense AI Unified Platform',
     version: '1.0.0'

@@ -12,6 +12,13 @@ import Papa from 'papaparse'
 import { dbRun, getWorkspaceDbPath, clearWorkspaceTables, closeWorkspaceDb } from '../config/database.js'
 import { getLLMClient } from '../services/llmService.js'
 import { parseSqlDump } from '../lib/sqlParser.js'
+import {
+  parseDelimitedText,
+  parseJsonOrJsonlText,
+  parseXmlText,
+  parseTextOrMarkdownContent
+} from '../lib/multiFormatParser.js'
+import { parseExcelSelectedSheets } from './business/connectors/excelParser.js'
 import { getWorkspaceId } from '../lib/security.js'
 
 const upload = multer({
@@ -686,6 +693,141 @@ router.post('/api/upload-sqlite', upload.single('file'), async (req, res) => {
   } catch (err) {
     try { fs.unlinkSync(req.file.path) } catch {}
     return res.status(500).json({ error: `Failed to import SQLite file: ${err.message}` })
+  }
+})
+
+// Unified Multi-Format File Upload Endpoint (.tsv, .xlsx, .xls, .jsonl, .xml, .txt, .md, .csv, .json)
+router.post('/api/upload-file', upload.single('file'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No file uploaded' })
+  }
+  const workspaceId = getWorkspaceId(req)
+  const origName = req.file.originalname || 'dataset'
+  const ext = path.extname(origName).toLowerCase()
+
+  try {
+    let formatCategory = 'tabular'
+    let rawStructured = null
+    let rawDocument = null
+    let relationships = []
+    let parsedTables = []
+    let datasetKey = 'Custom Upload'
+
+    if (ext === '.xlsx' || ext === '.xls') {
+      const excelResult = await parseExcelSelectedSheets(req.file, [])
+      parsedTables = excelResult.sheets.map((s) => ({
+        tableName: s.tableName,
+        columns: s.columns,
+        rows: s.rows
+      }))
+      relationships = excelResult.relationships || []
+      datasetKey = 'Custom Excel'
+    } else if (ext === '.tsv' || ext === '.csv') {
+      const text = fs.readFileSync(req.file.path, 'utf8')
+      const parsed = parseDelimitedText(text, origName, ext === '.tsv' ? '\t' : undefined)
+      parsedTables = parsed.tables
+      datasetKey = ext === '.tsv' ? 'Custom TSV' : 'Custom CSV'
+    } else if (ext === '.json' || ext === '.jsonl' || ext === '.ndjson') {
+      const text = fs.readFileSync(req.file.path, 'utf8')
+      const parsed = parseJsonOrJsonlText(text, origName)
+      formatCategory = 'structured'
+      rawStructured = parsed.rawStructured
+      parsedTables = parsed.tables
+      datasetKey = ext === '.json' ? 'Custom JSON' : 'Custom JSONL'
+    } else if (ext === '.xml') {
+      const text = fs.readFileSync(req.file.path, 'utf8')
+      const parsed = parseXmlText(text, origName)
+      formatCategory = 'structured'
+      rawStructured = parsed.rawStructured
+      parsedTables = parsed.tables
+      datasetKey = 'Custom XML'
+    } else if (ext === '.txt' || ext === '.md' || ext === '.markdown') {
+      const text = fs.readFileSync(req.file.path, 'utf8')
+      const parsed = parseTextOrMarkdownContent(text, origName)
+      formatCategory = 'text'
+      rawDocument = parsed.rawDocument
+      parsedTables = parsed.tables
+      datasetKey = ext === '.txt' ? 'Text Document' : 'Markdown Document'
+    } else {
+      throw new Error(`Unsupported file extension '${ext}'.`)
+    }
+
+    await clearWorkspaceTables(workspaceId)
+    for (const tbl of parsedTables) {
+      const colDefs = tbl.columns.map((c) => {
+        const t = String(c.type || '').toUpperCase()
+        const sqlType = t.includes('INT') ? 'INTEGER' : (t.includes('REAL') || t.includes('FLOAT') || t.includes('NUM')) ? 'REAL' : 'TEXT'
+        return `"${c.name.replace(/"/g, '')}" ${sqlType}`
+      }).join(', ')
+      await dbRun(`DROP TABLE IF EXISTS "${tbl.tableName.replace(/"/g, '')}"`, [], workspaceId)
+      await dbRun(`CREATE TABLE "${tbl.tableName.replace(/"/g, '')}" (${colDefs})`, [], workspaceId)
+
+      if (tbl.rows.length > 0) {
+        const colList = tbl.columns.map((c) => `"${c.name.replace(/"/g, '')}"`).join(', ')
+        const ph = tbl.columns.map(() => '?').join(', ')
+        const batchSize = Math.max(1, Math.min(180, Math.floor(800 / Math.max(1, tbl.columns.length))))
+        await dbRun('BEGIN TRANSACTION', [], workspaceId)
+        try {
+          for (let i = 0; i < tbl.rows.length; i += batchSize) {
+            const chunk = tbl.rows.slice(i, i + batchSize)
+            const placeholders = chunk.map(() => `(${ph})`).join(', ')
+            const vals = []
+            for (const row of chunk) {
+              for (const c of tbl.columns) {
+                const v = row?.[c.name]
+                vals.push(v === undefined ? null : typeof v === 'object' && v !== null ? JSON.stringify(v) : v)
+              }
+            }
+            await dbRun(`INSERT INTO "${tbl.tableName.replace(/"/g, '')}" (${colList}) VALUES ${placeholders}`, vals, workspaceId)
+          }
+          await dbRun('COMMIT', [], workspaceId)
+        } catch (insertErr) {
+          await dbRun('ROLLBACK', [], workspaceId).catch(() => {})
+          throw insertErr
+        }
+      }
+    }
+
+    const totalRecords = parsedTables.reduce((acc, t) => acc + t.rows.length, 0)
+    const totalCols = parsedTables.reduce((acc, t) => acc + t.columns.length, 0)
+    const tablesMeta = parsedTables.map((t) => ({
+      name: t.tableName,
+      records: t.rows.length,
+      primaryKey: t.columns.find((c) => c.pk)?.name || t.columns[0]?.name || 'id',
+      columns: t.columns,
+      sampleRows: t.rows.slice(0, 50)
+    }))
+
+    return res.json({
+      success: true,
+      datasetKey,
+      customDetails: {
+        name: origName,
+        workspaceId,
+        formatCategory,
+        rawDocument,
+        rawStructured,
+        tablesCount: tablesMeta.length,
+        columnsCount: totalCols,
+        relationshipsCount: relationships.length,
+        totalRecords,
+        totalSize: `${(req.file.size / 1024).toFixed(1)} KB`,
+        qualityScore: 98,
+        tables: tablesMeta,
+        relationships,
+        sampleRows: tablesMeta[0]?.sampleRows || [],
+        dynamicKpis: [
+          { title: 'Tables', value: String(tablesMeta.length) },
+          { title: 'Columns', value: String(totalCols) },
+          { title: 'Total Records', value: totalRecords.toLocaleString() }
+        ],
+        dynamicCharts: []
+      }
+    })
+  } catch (err) {
+    return res.status(400).json({ error: err.message || 'Failed to parse and ingest uploaded file.' })
+  } finally {
+    try { if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path) } catch {}
   }
 })
 
