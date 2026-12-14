@@ -48,16 +48,40 @@ function tryParseJsonObject(text) {
   }
 }
 
-async function inspectTargetTables(target, schemaContext = null) {
+function normalizeTableShape(t) {
+  if (!t || typeof t !== 'object') return null
+  const name = t.name || t.tableName
+  if (!name) return null
+  const rawCols = Array.isArray(t.columns) ? t.columns : []
+  const columns = rawCols
+    .map((c) => (typeof c === 'string' ? { name: c, type: 'TEXT' } : c))
+    .filter((c) => c && c.name)
+  return {
+    ...t,
+    name,
+    records: t.records ?? t.rowCount ?? (Array.isArray(t.sampleRows) ? t.sampleRows.length : 0),
+    columns,
+    sampleRows: Array.isArray(t.sampleRows) ? t.sampleRows : []
+  }
+}
+
+async function inspectTargetTables(target, schemaContext = null, preloadedTables = null) {
+  if (Array.isArray(preloadedTables) && preloadedTables.length > 0) {
+    return preloadedTables.map(normalizeTableShape).filter(Boolean)
+  }
   if (target.adapter?.getSchema) {
     try {
       const allowed = target.source?.selected_tables?.length > 0 ? target.source.selected_tables : null
       const discovered = await target.adapter.getSchema(target.config, allowed)
-      if (discovered?.tables?.length > 0) return discovered.tables
+      if (discovered?.tables?.length > 0) {
+        return discovered.tables.map(normalizeTableShape).filter(Boolean)
+      }
     } catch {}
   }
 
-  return Array.isArray(schemaContext?.tables) ? schemaContext.tables : []
+  return Array.isArray(schemaContext?.tables)
+    ? schemaContext.tables.map(normalizeTableShape).filter(Boolean)
+    : []
 }
 
 function buildCompactSchemaPrompt(tables, ragChunks, relationships = [], glossaryMetrics = []) {
@@ -66,10 +90,19 @@ function buildCompactSchemaPrompt(tables, ragChunks, relationships = [], glossar
     parts.push('LIVE DATABASE TABLES & COLUMNS:')
     for (const t of tables.slice(0, 20)) {
       const colDesc = (t.columns || [])
-        .map((c) => `${c.name} (${c.type || 'TEXT'})`)
+        .map((c) => {
+          const flags = [c.type || 'TEXT']
+          if (c.pk) flags.push('PK')
+          if (c.fk) flags.push('FK')
+          return `${c.name} (${flags.join(', ')})`
+        })
         .join(', ')
       const tag = t.domainTag ? ` [${t.domainTag}]` : ''
       parts.push(`- ${t.name}${tag} [${t.records ?? '?'} rows]: ${colDesc}`)
+      if (Array.isArray(t.sampleRows) && t.sampleRows.length > 0) {
+        const sampleStr = JSON.stringify(t.sampleRows.slice(0, 3)).slice(0, 380)
+        parts.push(`  Sample rows: ${sampleStr}`)
+      }
     }
   }
   if (Array.isArray(glossaryMetrics) && glossaryMetrics.length > 0) {
@@ -87,9 +120,9 @@ function buildCompactSchemaPrompt(tables, ragChunks, relationships = [], glossar
   }
   if (Array.isArray(ragChunks) && ragChunks.length > 0) {
     parts.push('\nRETRIEVED KNOWLEDGE & DATA CONTEXT:')
-    for (const ch of ragChunks.slice(0, 6)) {
+    for (const ch of ragChunks.slice(0, 8)) {
       const label = ch.chunkType ? `[${ch.chunkType}] ${ch.title || 'Context'}` : (ch.title || 'Context')
-      parts.push(`- ${label}: ${String(ch.content || '').slice(0, 500)}`)
+      parts.push(`- ${label}: ${String(ch.content || '').slice(0, 550)}`)
     }
   }
   return parts.join('\n') || 'No tables found in active workspace.'
@@ -151,6 +184,40 @@ function normalizeRowsNumericValues(rows, numericKeys) {
   })
 }
 
+function isIdOrKeyCol(name) {
+  return /^(id|.*_id|pk|sku|zip|postal_code)$/i.test(String(name || '').trim())
+}
+
+function inferSeriesValueFormat(colName) {
+  const s = String(colName || '')
+  if (/(rate|pct|percent|margin|share|ratio)/i.test(s)) return 'percent'
+  if (/(revenue|sales|amount|price|cost|profit|spend|budget|income|gmv|arr|mrr|salary|wage|fee|expense|refund|discount|clv|ltv|aov|total_val|order_val|monetary)/i.test(s)) {
+    return 'currency'
+  }
+  return 'number'
+}
+
+function isChronologicalOrdered(values) {
+  if (!Array.isArray(values) || values.length < 2) return true
+  const strs = values.map((v) => String(v ?? '').trim())
+  let asc = true
+  let desc = true
+  for (let i = 1; i < strs.length; i++) {
+    if (strs[i] < strs[i - 1]) asc = false
+    if (strs[i] > strs[i - 1]) desc = false
+  }
+  return asc || desc
+}
+
+function isChronologicalDescending(values) {
+  if (!Array.isArray(values) || values.length < 2) return false
+  const strs = values.map((v) => String(v ?? '').trim())
+  for (let i = 1; i < strs.length; i++) {
+    if (strs[i] > strs[i - 1]) return false
+  }
+  return strs[0] > strs[strs.length - 1]
+}
+
 /**
  * Validate and auto-select the best visualization for real SQL output rows.
  */
@@ -164,12 +231,19 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
     return { visualization: null, table: null }
   }
 
+  const resolveCol = (target) => {
+    if (!target) return null
+    const norm = String(target).trim().toLowerCase()
+    return columns.find((c) => c.toLowerCase() === norm) || null
+  }
+
   const colMeta = columns.map((name) => ({
     name,
     kind: classifyColumnValueType(rows, name)
   }))
 
   const numericCols = colMeta.filter((c) => c.kind === 'number').map((c) => c.name)
+  const chartableNumericCols = numericCols.filter((c) => !isIdOrKeyCol(c))
   const dateCols = colMeta.filter((c) => c.kind === 'date').map((c) => c.name)
   const categoryCols = colMeta.filter((c) => c.kind === 'string').map((c) => c.name)
 
@@ -178,13 +252,13 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
     rows: rows.slice(0, 200)
   }
 
-  // Scalar 1x1 answer or pure text-only answer -> no forced chart
+  // Scalar 1x1 answer -> no forced chart
   if (rows.length === 1 && columns.length === 1) {
     return { visualization: null, table: tablePayload }
   }
 
-  // Explicitly tabular or too many text columns without clean grouping
-  if (isTableRequested(query) || (columns.length > 5 && numericCols.length === 0)) {
+  // Explicitly tabular or no chartable non-ID numeric metrics
+  if (isTableRequested(query) || chartableNumericCols.length === 0) {
     return {
       visualization: {
         type: 'table',
@@ -196,71 +270,141 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
     }
   }
 
-  if (numericCols.length === 0) {
-    return {
-      visualization: {
-        type: 'table',
-        title: aiPlan?.chartTitle || defaultTitle || 'Query Results',
-        columns,
-        data: rows.slice(0, 100)
-      },
-      table: tablePayload
-    }
-  }
-
-  // Determine X axis
-  let xKey = aiPlan?.xKey && columns.includes(aiPlan.xKey) ? aiPlan.xKey : null
+  // Determine X axis (case-insensitive match on aiPlan.xKey, excluding numeric metric columns when category/date exists)
+  let xKey = resolveCol(aiPlan?.xKey)
   if (!xKey) {
-    xKey = dateCols[0] || categoryCols[0] || columns.find((c) => !numericCols.includes(c)) || columns[0]
+    xKey =
+      dateCols[0] ||
+      categoryCols[0] ||
+      columns.find((c) => !chartableNumericCols.includes(c)) ||
+      columns[0]
   }
 
-  // Determine Y series
+  // Determine Y series (case-insensitive, non-ID preferred)
   let yKeys = Array.isArray(aiPlan?.seriesKeys)
-    ? aiPlan.seriesKeys.filter((k) => columns.includes(k) && k !== xKey && numericCols.includes(k))
+    ? aiPlan.seriesKeys.map(resolveCol).filter((k) => k && k !== xKey && chartableNumericCols.includes(k))
     : []
+  yKeys = [...new Set(yKeys)]
   if (yKeys.length === 0) {
-    yKeys = numericCols.filter((c) => c !== xKey).slice(0, 3)
+    yKeys = chartableNumericCols.filter((c) => c !== xKey).slice(0, 3)
   }
   if (yKeys.length === 0) {
-    yKeys = [numericCols[0]]
+    yKeys = [chartableNumericCols[0]]
+  }
+
+  // Handle multi-dimensional categorical results (e.g. region + category + revenue)
+  // so duplicate X-axis ticks don't render ambiguous overlapping bars.
+  let workingRows = rows.slice(0, 100)
+  let workingXKey = xKey
+  let workingYKeys = yKeys
+
+  const extraGroupCols = categoryCols.filter((c) => c !== xKey && !yKeys.includes(c))
+  const uniqueXCount = new Set(workingRows.map((r) => String(r?.[xKey] ?? ''))).size
+  if (uniqueXCount < workingRows.length && extraGroupCols.length > 0 && !dateCols.includes(xKey)) {
+    const groupCol = extraGroupCols[0]
+    const distinctGroups = [...new Set(workingRows.map((r) => String(r?.[groupCol] ?? 'Other')))]
+    if (distinctGroups.length >= 2 && distinctGroups.length <= 6 && yKeys.length === 1) {
+      const metricKey = yKeys[0]
+      const pivotedMap = new Map()
+      for (const r of workingRows) {
+        const xv = String(r?.[xKey] ?? 'Unknown')
+        const gv = String(r?.[groupCol] ?? 'Other')
+        if (!pivotedMap.has(xv)) {
+          const base = { [xKey]: xv }
+          for (const g of distinctGroups) base[g] = 0
+          pivotedMap.set(xv, base)
+        }
+        const n = Number(r?.[metricKey])
+        pivotedMap.get(xv)[gv] = Number.isFinite(n) ? Number(n.toFixed(2)) : 0
+      }
+      workingRows = Array.from(pivotedMap.values())
+      workingYKeys = distinctGroups
+    } else if (workingRows.length <= 25) {
+      workingRows = workingRows.map((r) => ({
+        ...r,
+        _group_label: `${r?.[xKey] ?? 'N/A'} (${r?.[groupCol] ?? 'N/A'})`
+      }))
+      workingXKey = '_group_label'
+    } else {
+      return {
+        visualization: {
+          type: 'table',
+          title: aiPlan?.chartTitle || defaultTitle || 'Query Results',
+          columns,
+          data: workingRows
+        },
+        table: tablePayload
+      }
+    }
   }
 
   // Determine compatible chart type (backend validation overrides invalid suggestions)
   let chartType = String(aiPlan?.recommendedChartType || '').toLowerCase()
-  const isTimeSeries = dateCols.includes(xKey) || isTimeLikeName(xKey)
+  const isTimeSeries = dateCols.includes(workingXKey) || isTimeLikeName(workingXKey)
+  const isRankedTopQuery = /\b(top|bottom|highest|lowest|best|worst)\s*\d*\b/i.test(String(query || ''))
 
   if (!['bar', 'line', 'area', 'pie', 'table'].includes(chartType)) {
     chartType = ''
   }
 
-  if (isTimeSeries && yKeys.length >= 1) {
-    if (chartType !== 'bar' && chartType !== 'area') chartType = 'line'
-  } else if (chartType === 'pie' && (rows.length > 8 || yKeys.length > 1 || isTimeSeries)) {
+  const timeValues = workingRows.map((r) => r?.[workingXKey])
+  const timeIsOrdered = isTimeSeries && isChronologicalOrdered(timeValues)
+
+  if (workingRows.length === 1) {
+    chartType = 'bar'
+  } else if (isTimeSeries && workingYKeys.length >= 1) {
+    if (isRankedTopQuery && !timeIsOrdered) {
+      chartType = 'bar'
+    } else if (chartType !== 'bar' && chartType !== 'area') {
+      chartType = 'line'
+    }
+    if ((chartType === 'line' || chartType === 'area') && isChronologicalDescending(timeValues)) {
+      workingRows = [...workingRows].reverse()
+    }
+  } else if (
+    chartType === 'pie' &&
+    (workingRows.length > 8 ||
+      workingYKeys.length > 1 ||
+      isTimeSeries ||
+      workingRows.some((r) => Number(r?.[workingYKeys[0]]) < 0))
+  ) {
     chartType = 'bar'
   } else if (!chartType) {
-    if (isPartToWholeQuestion(query) && rows.length <= 7 && yKeys.length === 1 && !isTimeSeries) {
+    if (
+      isPartToWholeQuestion(query) &&
+      workingRows.length <= 7 &&
+      workingYKeys.length === 1 &&
+      !isTimeSeries &&
+      !workingRows.some((r) => Number(r?.[workingYKeys[0]]) < 0)
+    ) {
       chartType = 'pie'
     } else {
       chartType = 'bar'
     }
   }
 
-  // Check currency formatting cue
-  const isCurrency = yKeys.some((k) => /(revenue|sales|amount|price|cost|profit|spend|budget|income|value)/i.test(k))
-  const isPercent = yKeys.some((k) => /(rate|pct|percent|margin|share|ratio)/i.test(k))
+  const normalizedData =
+    workingYKeys === yKeys ? normalizeRowsNumericValues(workingRows, workingYKeys) : workingRows
 
-  const normalizedData = normalizeRowsNumericValues(rows.slice(0, 50), yKeys)
+  const primaryFormat =
+    workingYKeys.length === 1
+      ? inferSeriesValueFormat(workingYKeys[0])
+      : inferSeriesValueFormat(yKeys[0])
 
   const visualization = {
     type: chartType,
     title: aiPlan?.chartTitle || defaultTitle || `${yKeys.join(', ')} by ${xKey}`,
-    xKey,
-    series: yKeys.map((k) => ({
-      dataKey: k,
-      label: k.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase())
-    })),
+    xKey: workingXKey,
+    series: workingYKeys.map((k) => {
+      const fmt = workingYKeys === yKeys ? inferSeriesValueFormat(k) : primaryFormat
+      return {
+        dataKey: k,
+        label: k.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()),
+        valueFormat: fmt
+      }
+    }),
     data: normalizedData,
-    valueFormat: isCurrency ? 'currency' : isPercent ? 'percent' : 'number'
+    valueFormat: primaryFormat
   }
 
   return { visualization, table: tablePayload }
@@ -377,13 +521,18 @@ function summarizeRowsDeterministically(query, rows, visualization) {
   if (visualization && visualization.xKey && visualization.series?.length > 0 && visualization.data?.length > 0) {
     const xK = visualization.xKey
     const yK = visualization.series[0].dataKey
-    const top = visualization.data[0]
-    const total = visualization.data.reduce((acc, r) => acc + (Number(r[yK]) || 0), 0)
-    const fmt = (v) =>
-      visualization.valueFormat === 'currency'
-        ? `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
-        : Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })
-    return `Analyzed **${rows.length}** result groups for "${query}". Highest group is **${top[xK]}** at **${fmt(top[yK])}** (combined displayed total: **${fmt(total)}**).`
+    const fmtKind = visualization.series[0].valueFormat || visualization.valueFormat
+    const validRows = visualization.data.filter((r) => Number.isFinite(Number(r?.[yK])))
+    if (validRows.length > 0) {
+      const top = validRows.reduce((best, r) => (Number(r[yK]) > Number(best[yK]) ? r : best), validRows[0])
+      const fmt = (v) =>
+        fmtKind === 'currency'
+          ? `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+          : fmtKind === 'percent'
+          ? `${Number(v).toFixed(1)}%`
+          : Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })
+      return `Retrieved **${rows.length}** row(s) for "${query}". Peak **${visualization.series[0].label || yK}** is **${top[xK]}** at **${fmt(top[yK])}**.`
+    }
   }
   return `Retrieved **${rows.length}** row(s) from the active database.`
 }
@@ -744,13 +893,18 @@ router.post('/copilot-query', async (req, res) => {
     return true
   }).slice(0, 8)
 
-  const tables = await inspectTargetTables(target, schemaContext)
+  const tables = await inspectTargetTables(target, schemaContext, ctx.tables)
   const storedTables = target.source?.schema_metadata?.tables || []
   const enrichedTables = tables.map((t) => {
     const meta = storedTables.find((m) => m.name === t.name)
     return meta ? { ...t, domainTag: meta.domainTag } : t
   })
-  const relationships = Array.isArray(target.source?.relationships) ? target.source.relationships : []
+  const relationships =
+    Array.isArray(ctx.relationships) && ctx.relationships.length > 0
+      ? ctx.relationships
+      : Array.isArray(target.source?.relationships)
+        ? target.source.relationships
+        : []
   const dbGlossary = await listGlossaryMetrics(workspaceId).catch(() => [])
   const clientGlossary = Array.isArray(schemaContext?.glossaryMetrics) ? schemaContext.glossaryMetrics : []
   const seenGlossary = new Set()
@@ -762,30 +916,49 @@ router.post('/copilot-query', async (req, res) => {
   })
   const schemaPrompt = buildCompactSchemaPrompt(enrichedTables, ragChunks, relationships, glossaryMetrics)
 
-  // 2. Plan analytical query + visualization via LLM (or heuristic fallback)
+  // 2. Plan analytical query + visualization via LLM (2-stage focused SQL + self-correction like DBSense AI)
   let llm = null
   let aiPlan = null
+  let llmReachable = false
+  let llmUnavailable = false
+  let usedHeuristic = false
   try {
     llm = getLLMClient(req)
   } catch {
     llm = null
+    llmUnavailable = true
   }
 
   const dialect = target.dialect || 'SQLite'
+  const historySnippet = (Array.isArray(chatHistory) ? chatHistory : [])
+    .slice(-6)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.content || '').slice(0, 600)}`)
+    .join('\n')
+
+  const followUpContext = previousSql
+    ? `\nPrevious SQL executed in conversation:\n${String(previousSql).slice(0, 900)}\nPrevious output columns: ${(previousColumns || []).join(', ') || 'Unknown'}`
+    : ''
+
+  const hasActiveFilterValues = Boolean(
+    activeFilters &&
+      typeof activeFilters === 'object' &&
+      ((activeFilters.preset && activeFilters.preset !== 'all') ||
+        activeFilters.startDate ||
+        activeFilters.endDate ||
+        Object.values(activeFilters.dimensions || {}).some((arr) => Array.isArray(arr) && arr.length > 0))
+  )
+  const filterContext = hasActiveFilterValues
+    ? `\nACTIVE DASHBOARD FILTERS (apply in WHERE unless user asks to override): ${JSON.stringify({
+        tableName: activeFilters.tableName || undefined,
+        dateColumn: activeFilters.dateColumn || undefined,
+        preset: activeFilters.preset !== 'all' ? activeFilters.preset : undefined,
+        startDate: activeFilters.startDate || undefined,
+        endDate: activeFilters.endDate || undefined,
+        dimensions: activeFilters.dimensions
+      }).slice(0, 450)}`
+    : ''
+
   if (llm && tables.length > 0) {
-    const historySnippet = (Array.isArray(chatHistory) ? chatHistory : [])
-      .slice(-6)
-      .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.content || '').slice(0, 600)}`)
-      .join('\n')
-
-    const followUpContext = previousSql
-      ? `\nPrevious SQL executed in conversation:\n${String(previousSql).slice(0, 900)}\nPrevious output columns: ${(previousColumns || []).join(', ') || 'Unknown'}`
-      : ''
-
-    const filterContext = activeFilters && typeof activeFilters === 'object' && Object.values(activeFilters).some((v) => v !== null && v !== '' && !(Array.isArray(v) && v.length === 0))
-      ? `\nActive Dashboard Filters: ${JSON.stringify(activeFilters).slice(0, 400)}`
-      : ''
-
     const plannerPrompt = `You are DBSense Business Copilot — an enterprise BI SQL & analytics architect.
 Active SQL Dialect: ${dialect}
 
@@ -795,7 +968,7 @@ ${followUpContext}${filterContext}
 Recent conversation:
 ${historySnippet || 'None'}
 
-Respond ONLY with a single valid JSON object (no extra text) matching this contract:
+Respond ONLY with a single valid JSON object (no markdown fences, no extra text) matching this contract:
 {
   "needsSql": true | false,
   "sql": "Single read-only SELECT query using exact table & column names from LIVE DATABASE TABLES, or null if no DB query needed",
@@ -808,46 +981,150 @@ Respond ONLY with a single valid JSON object (no extra text) matching this contr
 
 Rules:
 - NEVER invent table or column names. Use ONLY columns listed in LIVE DATABASE TABLES.
+- Match string filter values to the casing/format visible in Sample rows (or use LOWER(col) LIKE '%val%').
 - If the user asks a follow-up ("filter that", "top 5", "break down by month", "compare with..."), refine Previous SQL using DISCOVERED TABLE RELATIONSHIPS when joining.
 - Aggregate metrics cleanly (SUM, COUNT, AVG) with clear snake_case aliases (e.g. total_revenue, order_count).
-- For monthly/time trends in SQLite use substr(date_col, 1, 7) AS month (and appropriate dialect syntax otherwise).
-- For purely conversational greetings or schema explanation questions where SQL adds no value, set needsSql=false and recommendedChartType="none".`
+- For monthly/time trends in SQLite use substr(CAST(date_col AS TEXT), 1, 7) AS month (and appropriate dialect syntax otherwise), ordered chronologically ASC.
+- For greetings or pure schema/glossary explanations where SQL adds no value, set needsSql=false and recommendedChartType="none".`
 
     try {
       const resp = await llm.chat.completions.create({
         model: llm.modelName,
         temperature: 0.1,
-        max_tokens: 700,
+        max_tokens: 800,
         messages: [
           { role: 'system', content: plannerPrompt },
           { role: 'user', content: String(query) }
         ]
       })
+      llmReachable = true
       aiPlan = tryParseJsonObject(resp.choices?.[0]?.message?.content || '')
     } catch (err) {
       console.warn('Copilot planner LLM error:', err.message)
       aiPlan = null
+      llmUnavailable = true
+    }
+
+    // Focused raw-SQL recovery (mirrors DBSense AI /api/rag-query) if JSON parsing failed
+    if (llmReachable && (!aiPlan || (aiPlan.needsSql !== false && !aiPlan.sql))) {
+      try {
+        const rawSqlPrompt = `You are a ${dialect} database expert. Given the schema and context below:
+${schemaPrompt}
+${followUpContext}${filterContext}
+
+Write a valid read-only ${dialect === 'MongoDB' ? 'SQL SELECT' : dialect} query to answer the user's question.
+Rules:
+- Return ONLY the raw SQL query string (SELECT or WITH ... SELECT).
+- If the input is a greeting or a conceptual/schema question that does NOT require querying the database, return EXACTLY "NO_SQL".
+- Do NOT wrap in markdown code blocks or add explanations.
+- Use ONLY exact table and column names from LIVE DATABASE TABLES.
+
+Recent Chat History:
+${historySnippet || 'None'}
+
+User Question: ${query}`
+        const sqlResp = await llm.chat.completions.create({
+          model: llm.modelName,
+          temperature: 0.1,
+          max_tokens: 500,
+          messages: [{ role: 'user', content: rawSqlPrompt }]
+        })
+        const rawCandidate = (sqlResp.choices?.[0]?.message?.content || '').trim()
+        const rawCheck = sanitizeAndValidateSelectSql(rawCandidate, 200)
+        if (rawCheck.noSql) {
+          aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
+        } else if (rawCheck.valid) {
+          aiPlan = { ...(aiPlan || {}), needsSql: true, sql: rawCheck.sql }
+        }
+      } catch (err) {
+        console.warn('Copilot raw-SQL recovery error:', err.message)
+      }
+    }
+  } else if (!llm) {
+    llmUnavailable = true
+  }
+
+  const explicitNoSql = Boolean(aiPlan && aiPlan.needsSql === false && !aiPlan.sql)
+
+  // Only use deterministic heuristic SQL when the LLM is unavailable/unconfigured (e.g. offline/CI)
+  if (!explicitNoSql && (!aiPlan || !aiPlan.sql) && (llmUnavailable || !llm || tables.length === 0)) {
+    if (tables.length > 0) {
+      aiPlan = { ...(aiPlan || {}), ...buildHeuristicFollowUpSql(query, previousSql, tables) }
+      usedHeuristic = true
     }
   }
 
-  // Use deterministic SQL plan if LLM unavailable or omitted SQL for a data question
-  const wantsTextOnly = aiPlan && aiPlan.needsSql === false && !/\b(revenue|sales|profit|orders|top|compare|by|count|average|growth|trend|total|show|chart|plot)\b/i.test(query)
-  if (!aiPlan && !wantsTextOnly) {
-    aiPlan = buildHeuristicFollowUpSql(query, previousSql, tables)
-  } else if (aiPlan && aiPlan.needsSql && !aiPlan.sql) {
-    aiPlan = { ...aiPlan, ...buildHeuristicFollowUpSql(query, previousSql, tables) }
-  }
-
-  // 3. Execute read-only SQL with validation & 1 self-correction retry
+  // 3. Execute read-only SQL with validation & up to 2 LLM self-correction retries (matching DBSense AI)
   let executedSql = null
   let rows = []
   let sqlError = null
 
-  if (!wantsTextOnly && aiPlan?.sql) {
-    const candidateCheck = sanitizeAndValidateSelectSql(aiPlan.sql, 200)
-    if (!candidateCheck.valid) {
-      sqlError = candidateCheck.error || 'Generated query failed read-only validation.'
-      // Try safe heuristic fallback if LLM wrote unsafe/invalid SQL
+  if (!explicitNoSql && aiPlan?.sql) {
+    let candidateSql = aiPlan.sql
+    const maxRetries = llm && llmReachable ? 2 : 0
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const check = sanitizeAndValidateSelectSql(candidateSql, 200)
+      if (check.noSql) {
+        executedSql = null
+        sqlError = null
+        break
+      }
+
+      if (!check.valid) {
+        sqlError = check.error || 'Generated query failed read-only validation.'
+      } else {
+        try {
+          rows = await executeReadOnlyForTarget(target, check.sql, [], 200)
+          executedSql = check.sql
+          sqlError = null
+          break
+        } catch (execErr) {
+          sqlError = execErr.message
+        }
+      }
+
+      if (attempt < maxRetries && llm && llmReachable) {
+        try {
+          const fixPrompt = `You are a ${dialect} database expert. Given the schema:
+${schemaPrompt}
+
+You previously generated this query:
+${candidateSql}
+
+However, it resulted in this error:
+${sqlError}
+
+Fix the SQL query and return ONLY a valid read-only SELECT (or WITH ... SELECT) query, or NO_SQL if no query is needed.
+Do NOT wrap it in markdown code blocks or add explanations.
+
+Recent Chat History:
+${historySnippet || 'None'}
+
+User Question: ${query}`
+          const fixResp = await llm.chat.completions.create({
+            model: llm.modelName,
+            temperature: 0.05,
+            max_tokens: 500,
+            messages: [{ role: 'user', content: fixPrompt }]
+          })
+          const fixedRaw = (fixResp.choices?.[0]?.message?.content || '').trim()
+          const fixedJson = tryParseJsonObject(fixedRaw)
+          if (fixedJson?.sql) {
+            candidateSql = fixedJson.sql
+            aiPlan = { ...aiPlan, ...fixedJson }
+          } else {
+            candidateSql = fixedRaw
+          }
+        } catch (fixErr) {
+          console.warn(`SQL self-correction attempt ${attempt + 1} failed:`, fixErr.message)
+          break
+        }
+      }
+    }
+
+    // Only fall back to heuristic SQL if the LLM was unreachable/unconfigured (never override a live LLM failure with unrelated rows)
+    if (sqlError && !executedSql && llmUnavailable) {
       const fallbackPlan = buildHeuristicFollowUpSql(query, previousSql, tables)
       if (fallbackPlan?.sql) {
         const fbCheck = sanitizeAndValidateSelectSql(fallbackPlan.sql, 200)
@@ -857,62 +1134,15 @@ Rules:
             executedSql = fbCheck.sql
             aiPlan = fallbackPlan
             sqlError = null
+            usedHeuristic = true
           } catch (fbErr) {
             sqlError = fbErr.message
           }
         }
       }
-    } else {
-      try {
-        rows = await executeReadOnlyForTarget(target, candidateCheck.sql, [], 200)
-        executedSql = candidateCheck.sql
-      } catch (execErr) {
-        sqlError = execErr.message
-        // One self-correction attempt via LLM
-        if (llm) {
-          try {
-            const fixResp = await llm.chat.completions.create({
-              model: llm.modelName,
-              temperature: 0.05,
-              max_tokens: 400,
-              messages: [
-                {
-                  role: 'system',
-                  content: `Fix this ${dialect} SELECT query. Error: ${execErr.message}\n\n${schemaPrompt}\nReturn ONLY valid JSON: {"sql": "SELECT ...", "xKey": "...", "seriesKeys": ["..."]}`
-                },
-                { role: 'user', content: `Broken SQL: ${candidateCheck.sql}\nOriginal Question: ${query}` }
-              ]
-            })
-            const fixed = tryParseJsonObject(fixResp.choices?.[0]?.message?.content || '')
-            if (fixed?.sql) {
-              const fixedCheck = sanitizeAndValidateSelectSql(fixed.sql, 200)
-              if (fixedCheck.valid) {
-                rows = await executeReadOnlyForTarget(target, fixedCheck.sql, [], 200)
-                executedSql = fixedCheck.sql
-                aiPlan = { ...aiPlan, ...fixed }
-                sqlError = null
-              }
-            }
-          } catch {}
-        }
-
-        // Heuristic fallback if self-correction also failed
-        if (sqlError) {
-          const fallbackPlan = buildHeuristicFollowUpSql(query, previousSql, tables)
-          if (fallbackPlan?.sql) {
-            try {
-              const fbCheck = sanitizeAndValidateSelectSql(fallbackPlan.sql, 200)
-              if (fbCheck.valid) {
-                rows = await executeReadOnlyForTarget(target, fbCheck.sql, [], 200)
-                executedSql = fbCheck.sql
-                aiPlan = fallbackPlan
-                sqlError = null
-              }
-            } catch {}
-          }
-        }
-      }
     }
+  } else if (!explicitNoSql && llm && llmReachable && tables.length > 0 && !sqlError) {
+    sqlError = 'Could not construct a valid SQL query for this question. Please rephrase with specific table or column names.'
   }
 
   // 4. Backend chart validation & selection
@@ -923,29 +1153,75 @@ Rules:
     defaultTitle: String(query).slice(0, 60)
   })
 
-  // 5. Grounded natural-language executive answer
+  // 5. Grounded natural-language executive answer (DBSense AI synthesis parity)
   let answer = ''
-  if (wantsTextOnly && aiPlan?.answerPrefix) {
-    answer = aiPlan.answerPrefix
+  if (explicitNoSql) {
+    if (llm && llmReachable) {
+      try {
+        const convMessages = [
+          {
+            role: 'system',
+            content: `You are DBSense Business Copilot, an expert Database Architect and Business Intelligence Analyst.
+Use the provided context to accurately answer the user's question about their schema, KPI glossary, or data without inventing tables, columns, or metrics.
+
+Context:
+${schemaPrompt}`
+          },
+          ...(Array.isArray(chatHistory) ? chatHistory : [])
+            .slice(-4)
+            .filter((m) => m.role === 'user' || m.role === 'assistant')
+            .map((m) => ({
+              role: m.role,
+              content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
+            })),
+          { role: 'user', content: String(query) }
+        ]
+        const convResp = await llm.chat.completions.create({
+          model: llm.modelName,
+          temperature: 0.2,
+          max_tokens: 900,
+          messages: convMessages
+        })
+        answer = convResp.choices?.[0]?.message?.content?.trim() || aiPlan?.answerPrefix || 'How can I help analyze your business data?'
+      } catch {
+        answer = aiPlan?.answerPrefix || 'Ask a question about your tables, metrics, or trends.'
+      }
+    } else {
+      answer = aiPlan?.answerPrefix || 'Ask a question about your tables, metrics, or trends.'
+    }
   } else if (sqlError && !executedSql) {
-    answer = `I could not execute an analytical query against the active dataset (${sqlError}). Ensure a dataset or cloud connection is loaded.`
-  } else if (llm && rows.length > 0) {
+    answer = `I could not execute a valid SQL query against the active dataset (${sqlError}). Try referencing an exact column from your active tables or inspect the RAG Index above.`
+  } else if (llm && llmReachable && rows.length > 0) {
     try {
-      const sampleJson = JSON.stringify(rows.slice(0, 12))
+      const resultsPreview = JSON.stringify(rows.slice(0, 40)).slice(0, 4000)
+      const summaryMessages = [
+        {
+          role: 'system',
+          content: `You are an expert Business Intelligence Data Analyst assistant.
+Use the executed SQL query and exact query results below to answer the user's question accurately in clear, concise Markdown.
+Rules:
+- Use ONLY numbers and values present in the Query Execution Results. Never fabricate or extrapolate missing rows.
+- When helpful for multi-row comparisons, include key figures cleanly (bullet points or a compact Markdown table).
+
+Context:
+${schemaPrompt.slice(0, 2500)}
+${executedSql ? `\nExecuted SQL Query: ${executedSql}` : ''}
+Query Execution Results (${rows.length} row(s) returned, showing up to 40): ${resultsPreview}`
+        },
+        ...(Array.isArray(chatHistory) ? chatHistory : [])
+          .slice(-4)
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => ({
+            role: m.role,
+            content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
+          })),
+        { role: 'user', content: String(query) }
+      ]
       const summaryResp = await llm.chat.completions.create({
         model: llm.modelName,
         temperature: 0.2,
-        max_tokens: 350,
-        messages: [
-          {
-            role: 'system',
-            content: 'You are a Business Intelligence analyst. Summarize the EXACT SQL query results below in 2-3 concise Markdown sentences. Use ONLY numbers present in the data. Never fabricate values.'
-          },
-          {
-            role: 'user',
-            content: `Question: ${query}\nRows (${rows.length} total): ${sampleJson}`
-          }
-        ]
+        max_tokens: 900,
+        messages: summaryMessages
       })
       answer = summaryResp.choices?.[0]?.message?.content?.trim() || summarizeRowsDeterministically(query, rows, visualization)
     } catch {
@@ -959,6 +1235,14 @@ Rules:
     ? Object.keys(rows[0]).map((name) => ({ name, type: classifyColumnValueType(rows, name) }))
     : []
 
+  const executionStatus = executedSql
+    ? usedHeuristic
+      ? 'heuristic_executed'
+      : 'executed'
+    : sqlError
+      ? 'error'
+      : 'text_only'
+
   return res.json({
     success: !sqlError || Boolean(executedSql),
     answer,
@@ -968,11 +1252,16 @@ Rules:
     sqlQuery: executedSql,
     error: sqlError,
     metadata: {
-      source: target.kind === 'workspace_sqlite' ? 'actual_database' : target.kind,
+      source: ctx.isFederated
+        ? 'duckdb_federated'
+        : target.kind === 'workspace_sqlite'
+          ? 'actual_database'
+          : target.kind,
       dialect,
       connectionId: target.connection?.id || connectionId || null,
       rowCount: rows.length,
-      executionStatus: executedSql ? 'executed' : sqlError ? 'error' : 'text_only',
+      executionStatus,
+      usedHeuristic,
       columns: colMeta,
       tables: tables.map((t) => t.name),
       provenance: ragChunks.slice(0, 6).map((c) => ({
@@ -990,8 +1279,8 @@ Rules:
       relationshipsCount: relationships.length
     },
     relationships: relationships.slice(0, 10),
-    confidence: executedSql ? 0.94 : 0.72,
-    provider: llm?.provider || 'heuristic'
+    confidence: executedSql ? (usedHeuristic ? 0.78 : 0.96) : sqlError ? 0.25 : 0.86,
+    provider: usedHeuristic ? 'heuristic' : llm?.provider ? `${llm.provider} (${llm.modelName})` : 'heuristic'
   })
   } finally {
     await ctx?.close?.()

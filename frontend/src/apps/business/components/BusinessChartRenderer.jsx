@@ -35,23 +35,32 @@ export function formatChartValue(value, valueFormat = 'number') {
   return num.toLocaleString('en-US', { maximumFractionDigits: 2 })
 }
 
-function CustomTooltip({ active, payload, label, valueFormat }) {
+function formatXAxisTick(val) {
+  const s = String(val ?? '')
+  return s.length > 18 ? `${s.slice(0, 16)}…` : s
+}
+
+function CustomTooltip({ active, payload, label, valueFormat, series = [] }) {
   if (!active || !payload || !payload.length) return null
   return (
     <div className="bg-dark-900 border border-white/15 rounded-lg px-3.5 py-2.5 shadow-xl text-xs">
       <div className="font-bold text-white mb-1.5 border-b border-white/10 pb-1">{String(label ?? '')}</div>
       <div className="space-y-1">
-        {payload.map((entry, idx) => (
-          <div key={idx} className="flex items-center justify-between gap-4">
-            <span className="flex items-center gap-1.5 text-gray-300">
-              <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: entry.color }} />
-              {entry.name || entry.dataKey}
-            </span>
-            <span className="font-mono font-semibold text-white">
-              {formatChartValue(entry.value, valueFormat)}
-            </span>
-          </div>
-        ))}
+        {payload.map((entry, idx) => {
+          const matchedSeries = series.find((s) => s.dataKey === entry.dataKey)
+          const itemFormat = matchedSeries?.valueFormat || valueFormat
+          return (
+            <div key={idx} className="flex items-center justify-between gap-4">
+              <span className="flex items-center gap-1.5 text-gray-300">
+                <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: entry.color }} />
+                {entry.name || entry.dataKey}
+              </span>
+              <span className="font-mono font-semibold text-white">
+                {formatChartValue(entry.value, itemFormat)}
+              </span>
+            </div>
+          )
+        })}
       </div>
     </div>
   )
@@ -163,7 +172,7 @@ export default function BusinessChartRenderer({
                 <Cell key={idx} fill={SERIES_COLORS[idx % SERIES_COLORS.length]} />
               ))}
             </Pie>
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
             <Legend wrapperStyle={{ fontSize: '11px', color: '#D1D5DB' }} />
           </PieChart>
         </ResponsiveContainer>
@@ -177,14 +186,14 @@ export default function BusinessChartRenderer({
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={data} margin={{ top: 8, right: 14, left: 4, bottom: 8 }}>
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-            <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} />
+            <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} tickFormatter={formatXAxisTick} />
             <YAxis
               stroke="#9CA3AF"
               fontSize={11}
               tickLine={false}
               tickFormatter={(v) => formatChartValue(v, valueFormat)}
             />
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
             {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
             {series.map((s, idx) => (
               <Line
@@ -210,14 +219,14 @@ export default function BusinessChartRenderer({
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data} margin={{ top: 8, right: 14, left: 4, bottom: 8 }}>
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-            <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} />
+            <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} tickFormatter={formatXAxisTick} />
             <YAxis
               stroke="#9CA3AF"
               fontSize={11}
               tickLine={false}
               tickFormatter={(v) => formatChartValue(v, valueFormat)}
             />
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
             {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
             {series.map((s, idx) => {
               const color = SERIES_COLORS[idx % SERIES_COLORS.length]
@@ -245,14 +254,14 @@ export default function BusinessChartRenderer({
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 8, right: 14, left: 4, bottom: 8 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-          <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} />
+          <XAxis dataKey={xKey} stroke="#9CA3AF" fontSize={11} tickLine={false} tickFormatter={formatXAxisTick} />
           <YAxis
             stroke="#9CA3AF"
             fontSize={11}
             tickLine={false}
             tickFormatter={(v) => formatChartValue(v, valueFormat)}
           />
-          <Tooltip content={<CustomTooltip valueFormat={valueFormat} />} />
+          <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
           {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
           {series.map((s, idx) => (
             <Bar
