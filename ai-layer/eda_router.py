@@ -33,19 +33,40 @@ class EdaSummaryRequest(BaseModel):
 
 
 def _clean_value(v):
-    if v is None or (isinstance(v, float) and np.isnan(v)):
+    if v is None:
         return None
-    if pd.isna(v):
-        return None
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
     if isinstance(v, (np.integer, int)):
         return int(v)
     if isinstance(v, (np.floating, float)):
+        if not np.isfinite(v):
+            return None
         return round(float(v), 4)
+    try:
+        if pd.isna(v):
+            return None
+    except Exception:
+        pass
     if isinstance(v, (pd.Timestamp, np.datetime64)):
         return str(v)
-    if isinstance(v, (dict, list)):
-        return json.dumps(v)
-    return str(v) if not isinstance(v, (bool, str, int, float)) else v
+    if isinstance(v, (dict, list, tuple, set)):
+        return json.dumps(list(v) if isinstance(v, set) else v, default=str)
+    return str(v) if not isinstance(v, (str, int, float, bool)) else v
+
+
+def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    df_norm = df.copy()
+    for col in df_norm.columns:
+        if df_norm[col].dtype == object or str(df_norm[col].dtype) == "object":
+            has_unhashable = df_norm[col].dropna().apply(lambda v: isinstance(v, (dict, list, tuple, set))).any()
+            if has_unhashable:
+                df_norm[col] = df_norm[col].apply(
+                    lambda v: json.dumps(list(v) if isinstance(v, set) else v, default=str)
+                    if isinstance(v, (dict, list, tuple, set))
+                    else v
+                )
+    return df_norm.replace(r"^\s*$", np.nan, regex=True)
 
 
 def _serialize_records(df_slice: pd.DataFrame) -> List[Dict[str, Any]]:
@@ -67,7 +88,7 @@ def _infer_semantic_type(series: pd.Series, col_name: str) -> Dict[str, Any]:
     if pd.api.types.is_datetime64_any_dtype(series):
         return {"semantic_type": "Datetime", "dirty_numeric": False}
 
-    if pd.api.types.is_numeric_dtype(series):
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
         if (lower_name == "id" or lower_name.endswith("_id")) and n_unique >= max(1, int(0.8 * max(len(non_null), 1))):
             return {"semantic_type": "Identifier (Numeric)", "dirty_numeric": False}
         if pd.api.types.is_integer_dtype(series) and n_unique <= 15:
@@ -111,8 +132,8 @@ def get_eda_profile(req: EdaProfileRequest):
             row_limit=req.row_limit,
         )
 
-        # Normalize empty strings to NaN for accurate missing value diagnostics
-        df_clean = df.replace(r"^\s*$", np.nan, regex=True)
+        # Normalize unhashable cells and empty strings to NaN for accurate diagnostics
+        df_clean = _normalize_dataframe(df)
 
         rows, cols = df_clean.shape
         total_cells = int(rows * cols)
@@ -185,8 +206,11 @@ def get_eda_profile(req: EdaProfileRequest):
             })
 
             # Mathematical summary
-            if pd.api.types.is_numeric_dtype(series) or sem_info["dirty_numeric"]:
-                num_s = pd.to_numeric(series, errors="coerce") if pd.api.types.is_numeric_dtype(series) else series.apply(extract_number)
+            is_bool_col = pd.api.types.is_bool_dtype(series)
+            is_real_num = pd.api.types.is_numeric_dtype(series) and not is_bool_col
+            if is_real_num or sem_info["dirty_numeric"]:
+                num_s = pd.to_numeric(series, errors="coerce") if is_real_num else series.apply(extract_number)
+                num_s = num_s.replace([np.inf, -np.inf], np.nan)
                 valid = num_s.dropna()
                 if len(valid) > 0:
                     df_num[col] = num_s
@@ -199,19 +223,21 @@ def get_eda_profile(req: EdaProfileRequest):
                     iqr_outliers = int(((valid < lower) | (valid > upper)).sum()) if iqr > 0 else 0
                     skew_val = float(valid.skew()) if len(valid) > 2 else 0.0
                     kurt_val = float(valid.kurt()) if len(valid) > 3 else 0.0
+                    mean_val = float(valid.mean())
+                    std_val = float(valid.std(ddof=1)) if len(valid) > 1 else 0.0
                     numeric_math.append({
                         "column": col,
                         "count": int(len(valid)),
-                        "mean": round(float(valid.mean()), 4),
-                        "std": round(float(valid.std(ddof=1)), 4) if len(valid) > 1 else 0.0,
+                        "mean": round(mean_val, 4) if np.isfinite(mean_val) else 0.0,
+                        "std": round(std_val, 4) if np.isfinite(std_val) else 0.0,
                         "min": round(float(valid.min()), 4),
                         "q25": round(q25, 4),
                         "median": round(q50, 4),
                         "q75": round(q75, 4),
                         "max": round(float(valid.max()), 4),
                         "iqr": round(iqr, 4),
-                        "skewness": round(skew_val, 3) if not np.isnan(skew_val) else 0.0,
-                        "kurtosis": round(kurt_val, 3) if not np.isnan(kurt_val) else 0.0,
+                        "skewness": round(skew_val, 3) if np.isfinite(skew_val) else 0.0,
+                        "kurtosis": round(kurt_val, 3) if np.isfinite(kurt_val) else 0.0,
                         "zeros": int((valid == 0).sum()),
                         "negatives": int((valid < 0).sum()),
                         "iqr_outliers": iqr_outliers,

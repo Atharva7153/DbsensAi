@@ -11,7 +11,8 @@ export default function Clustering() {
   const [analysis] = useState(() => loadAnalysis())
   const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
   
-  const isCustom = isCustomDatasetKey(currentDatasetKey)
+  const isBuiltInDemo = Boolean(DATASETS[currentDatasetKey])
+  const isCustom = isCustomDatasetKey(currentDatasetKey) || (!isBuiltInDemo && Boolean(analysis.customData || analysis.tables?.length))
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
   const allTables = useMemo(() => analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [], [analysis, datasetMeta])
   
@@ -57,8 +58,10 @@ export default function Clustering() {
         available_columns: availableColumns,
         table_name: selectedTableName || "Dataset"
       });
-      if (response?.data?.suggestions) {
+      if (response?.status < 400 && response?.data?.suggestions) {
         setSuggestions(response.data.suggestions);
+      } else {
+        setErrorMsg(response?.data?.detail || response?.data?.error || "Failed to fetch AI suggestions.");
       }
     } catch (e) {
       console.error("Failed to fetch suggestions", e);
