@@ -1,6 +1,6 @@
 import React from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { Database, LogOut, BarChart3, Sparkles, Brain, ShieldCheck, ArrowLeftRight, TrendingUp, BookOpen, Table2 } from 'lucide-react'
+import { Database, LogOut, BarChart3, Sparkles, Brain, ShieldCheck, ArrowLeftRight, TrendingUp, BookOpen, Table2, DollarSign, Users, Rocket } from 'lucide-react'
 import { clearAnalysis, loadAnalysis } from '../../../shared/lib/analysisState'
 import { motion } from 'framer-motion'
 
@@ -9,6 +9,9 @@ import { motion } from 'framer-motion'
  */
 export const BUSINESS_NAV_LINKS = [
   { name: 'Business Intelligence', path: '/business-intel', icon: BarChart3 },
+  { name: 'Financial Health & P&L', path: '/financial-health', icon: DollarSign },
+  { name: 'Customers & Operations', path: '/customers-ops', icon: Users },
+  { name: 'Growth & Action Plan', path: '/strategy', icon: Rocket },
   { name: 'Data Explorer', path: '/data-explorer', icon: Table2 },
   { name: 'Data Analytics & Forecast', path: '/analytics', icon: TrendingUp },
   { name: 'Schema & Data Quality', path: '/schema-quality', icon: ShieldCheck },

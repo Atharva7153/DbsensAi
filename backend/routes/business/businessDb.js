@@ -195,6 +195,53 @@ const initPromise = (async () => {
       updated_at TEXT NOT NULL
     )
   `)
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS business_semantic_models (
+      workspace_id TEXT NOT NULL,
+      source_id TEXT NOT NULL DEFAULT 'workspace_default',
+      model_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, source_id)
+    )
+  `)
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS business_anomaly_alerts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      source_id TEXT,
+      table_name TEXT,
+      metric_name TEXT,
+      period TEXT,
+      severity TEXT NOT NULL DEFAULT 'warning',
+      category TEXT NOT NULL DEFAULT 'time_series',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      metric_value REAL,
+      baseline_value REAL,
+      z_score REAL,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_at TEXT NOT NULL
+    )
+  `)
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS business_goals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      user_id TEXT NOT NULL DEFAULT 'anonymous',
+      title TEXT NOT NULL,
+      metric_role TEXT NOT NULL,
+      target_value REAL NOT NULL,
+      baseline_value REAL DEFAULT 0,
+      unit TEXT NOT NULL DEFAULT 'currency',
+      deadline TEXT,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `)
 })().catch((err) => {
   console.error('Business DB initialization error:', err)
 })
@@ -984,4 +1031,208 @@ export async function saveBriefingConfig(workspaceId, userId = 'anonymous', cfg 
     ]
   )
   return getBriefingConfig(workspaceId)
+}
+
+// ─── Semantic Business Models, Anomaly Alerts & Business Goals ────────────────
+
+export async function getSemanticModel(workspaceId, sourceId = 'workspace_default') {
+  await ensureBusinessDb()
+  const sid = sourceId || 'workspace_default'
+  const row = await get(
+    `SELECT * FROM business_semantic_models WHERE workspace_id = ? AND source_id = ?`,
+    [workspaceId, sid]
+  )
+  if (!row) return null
+  return {
+    workspaceId: row.workspace_id,
+    sourceId: row.source_id,
+    model: safeParseJson(row.model_json, {}),
+    updatedAt: row.updated_at
+  }
+}
+
+export async function saveSemanticModel(workspaceId, sourceId = 'workspace_default', model = {}) {
+  await ensureBusinessDb()
+  const sid = sourceId || 'workspace_default'
+  const now = new Date().toISOString()
+  await run(
+    `INSERT INTO business_semantic_models (workspace_id, source_id, model_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(workspace_id, source_id) DO UPDATE SET
+       model_json = excluded.model_json,
+       updated_at = excluded.updated_at`,
+    [workspaceId, sid, JSON.stringify(model || {}), now]
+  )
+  return getSemanticModel(workspaceId, sid)
+}
+
+export async function replaceWorkspaceAnomalies(workspaceId, sourceId, alerts = []) {
+  await ensureBusinessDb()
+  const now = new Date().toISOString()
+  if (sourceId) {
+    await run(`DELETE FROM business_anomaly_alerts WHERE workspace_id = ? AND source_id = ? AND status = 'open'`, [workspaceId, sourceId])
+  } else {
+    await run(`DELETE FROM business_anomaly_alerts WHERE workspace_id = ? AND status = 'open'`, [workspaceId])
+  }
+  for (const a of alerts.slice(0, 60)) {
+    const id = a.id || `anom_${crypto.randomBytes(6).toString('hex')}`
+    await run(
+      `INSERT OR REPLACE INTO business_anomaly_alerts
+       (id, workspace_id, source_id, table_name, metric_name, period, severity, category, title, description, metric_value, baseline_value, z_score, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        workspaceId,
+        sourceId || null,
+        a.tableName || null,
+        a.metricName || null,
+        a.period || null,
+        a.severity || 'warning',
+        a.category || 'time_series',
+        a.title || 'Anomaly Detected',
+        a.description || '',
+        a.metricValue ?? null,
+        a.baselineValue ?? null,
+        a.zScore ?? null,
+        a.status || 'open',
+        now
+      ]
+    )
+  }
+}
+
+export async function listWorkspaceAnomalies(workspaceId, { includeDismissed = false } = {}) {
+  await ensureBusinessDb()
+  const rows = includeDismissed
+    ? await all(`SELECT * FROM business_anomaly_alerts WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 80`, [workspaceId])
+    : await all(`SELECT * FROM business_anomaly_alerts WHERE workspace_id = ? AND status != 'dismissed' ORDER BY created_at DESC LIMIT 80`, [workspaceId])
+  return rows.map((r) => ({
+    id: r.id,
+    workspaceId: r.workspace_id,
+    sourceId: r.source_id,
+    tableName: r.table_name,
+    metricName: r.metric_name,
+    period: r.period,
+    severity: r.severity,
+    category: r.category,
+    title: r.title,
+    description: r.description,
+    metricValue: r.metric_value,
+    baselineValue: r.baseline_value,
+    zScore: r.z_score,
+    status: r.status,
+    createdAt: r.created_at
+  }))
+}
+
+export async function updateAnomalyStatus(workspaceId, anomalyId, status = 'dismissed') {
+  await ensureBusinessDb()
+  const res = await run(
+    `UPDATE business_anomaly_alerts SET status = ? WHERE id = ? AND workspace_id = ?`,
+    [status, anomalyId, workspaceId]
+  )
+  return res.changes > 0
+}
+
+export async function listBusinessGoals(workspaceId) {
+  await ensureBusinessDb()
+  const rows = await all(
+    `SELECT * FROM business_goals WHERE workspace_id = ? ORDER BY created_at DESC`,
+    [workspaceId]
+  )
+  return rows.map((r) => ({
+    id: r.id,
+    workspaceId: r.workspace_id,
+    userId: r.user_id,
+    title: r.title,
+    metricRole: r.metric_role,
+    targetValue: Number(r.target_value),
+    baselineValue: Number(r.baseline_value || 0),
+    unit: r.unit || 'currency',
+    deadline: r.deadline || null,
+    status: r.status || 'active',
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  }))
+}
+
+export async function createBusinessGoal(workspaceId, userId = 'anonymous', payload = {}) {
+  await ensureBusinessDb()
+  const id = `goal_${crypto.randomBytes(6).toString('hex')}`
+  const now = new Date().toISOString()
+  await run(
+    `INSERT INTO business_goals (id, workspace_id, user_id, title, metric_role, target_value, baseline_value, unit, deadline, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    [
+      id,
+      workspaceId,
+      userId,
+      String(payload.title || 'Revenue Target').trim(),
+      String(payload.metricRole || 'revenue').trim(),
+      Number(payload.targetValue || 0),
+      Number(payload.baselineValue || 0),
+      String(payload.unit || 'currency').trim(),
+      payload.deadline || null,
+      now,
+      now
+    ]
+  )
+  const created = await get(`SELECT * FROM business_goals WHERE id = ?`, [id])
+  return {
+    id: created.id,
+    workspaceId: created.workspace_id,
+    userId: created.user_id,
+    title: created.title,
+    metricRole: created.metric_role,
+    targetValue: Number(created.target_value),
+    baselineValue: Number(created.baseline_value || 0),
+    unit: created.unit,
+    deadline: created.deadline,
+    status: created.status,
+    createdAt: created.created_at,
+    updatedAt: created.updated_at
+  }
+}
+
+export async function updateBusinessGoal(workspaceId, goalId, patch = {}) {
+  await ensureBusinessDb()
+  const existing = await get(`SELECT * FROM business_goals WHERE id = ? AND workspace_id = ?`, [goalId, workspaceId])
+  if (!existing) return null
+  const now = new Date().toISOString()
+  await run(
+    `UPDATE business_goals SET title = ?, metric_role = ?, target_value = ?, baseline_value = ?, unit = ?, deadline = ?, status = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`,
+    [
+      patch.title !== undefined ? String(patch.title).trim() : existing.title,
+      patch.metricRole !== undefined ? String(patch.metricRole).trim() : existing.metric_role,
+      patch.targetValue !== undefined ? Number(patch.targetValue) : existing.target_value,
+      patch.baselineValue !== undefined ? Number(patch.baselineValue) : existing.baseline_value,
+      patch.unit !== undefined ? String(patch.unit).trim() : existing.unit,
+      patch.deadline !== undefined ? patch.deadline : existing.deadline,
+      patch.status !== undefined ? String(patch.status) : existing.status,
+      now,
+      goalId,
+      workspaceId
+    ]
+  )
+  const updated = await get(`SELECT * FROM business_goals WHERE id = ?`, [goalId])
+  return {
+    id: updated.id,
+    workspaceId: updated.workspace_id,
+    userId: updated.user_id,
+    title: updated.title,
+    metricRole: updated.metric_role,
+    targetValue: Number(updated.target_value),
+    baselineValue: Number(updated.baseline_value || 0),
+    unit: updated.unit,
+    deadline: updated.deadline,
+    status: updated.status,
+    createdAt: updated.created_at,
+    updatedAt: updated.updated_at
+  }
+}
+
+export async function deleteBusinessGoal(workspaceId, goalId) {
+  await ensureBusinessDb()
+  const res = await run(`DELETE FROM business_goals WHERE id = ? AND workspace_id = ?`, [goalId, workspaceId])
+  return res.changes > 0
 }

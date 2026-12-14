@@ -307,21 +307,22 @@ export default function BusinessCopilot() {
 
   const suggestedQuestions = useMemo(() => {
     const firstTable = tables[0]
-    const tName = firstTable?.name || analysis.dataset || 'dataset'
     const cols = (firstTable?.columns || [])
       .map((c) => (typeof c === 'string' ? c : c.name))
       .filter(Boolean)
-    const catCol = cols.find((c) => /region|category|segment|country|channel|product/i.test(c)) ||
-      cols.find((c) => !/(^id$|_id$|date|price|amount|revenue|sales)/i.test(c))
+    const catCol = cols.find((c) => /region|category|segment|country|channel|product/i.test(c))
     const numCol = cols.find((c) => /revenue|sales|amount|profit|price|total|qty/i.test(c))
-    const dateCol = cols.find((c) => /date|month|year|created/i.test(c))
 
-    const qs = []
-    if (numCol && catCol) qs.push(`Show ${numCol} by ${catCol}`)
-    if (numCol && dateCol) qs.push(`Compare monthly ${numCol} trend`)
-    if (catCol) qs.push(`Show top 10 ${catCol} performance`)
-    if (qs.length < 3) qs.push(`Summarize key business metrics in ${tName}`)
-    return qs.slice(0, 4)
+    const qs = [
+      'How is my business performing overall?',
+      'Why is my profit or revenue decreasing?',
+      'Where am I losing money and what are my biggest expenses?',
+      'What unusual activities are happening?',
+      'Forecast next month revenue',
+      'What should I do to improve my business?'
+    ]
+    if (numCol && catCol) qs.unshift(`Show ${numCol} by ${catCol}`)
+    return qs.slice(0, 6)
   }, [tables, analysis.dataset])
 
   const executeQuery = async (userQuery) => {

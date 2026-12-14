@@ -8,6 +8,16 @@ import { getActorScope, getBusinessSource, listGlossaryMetrics } from './busines
 import { resolveExecutionTarget, executeReadOnlyForTarget } from './connectors/connectorRegistry.js'
 import { validateMultiSourceSelection } from './analysisEngine.js'
 import { retrieveBusinessRagChunks } from './businessRagEngine.js'
+import { resolveBusinessExecutionContext } from './federatedQueryEngine.js'
+import { computeFinancialHealth } from './financialHealthEngine.js'
+import { computeRootCauseAnalysis } from './rootCauseEngine.js'
+import { scanBusinessAnomalies } from './anomalyEngine.js'
+import { computeCustomerIntelligence } from './customerIntelEngine.js'
+import { computeOperationsEfficiency } from './operationsEngine.js'
+import { detectBusinessOpportunities } from './opportunityEngine.js'
+import { generatePrescriptivePlan } from './prescriptiveEngine.js'
+import { computeTimeSeriesForecast } from './forecastEngine.js'
+import { pickTableForDomain } from './semanticModelEngine.js'
 
 const router = express.Router()
 const AI_LAYER_URL = process.env.AI_LAYER_URL || 'http://127.0.0.1:8000'
@@ -378,6 +388,251 @@ function summarizeRowsDeterministically(query, rows, visualization) {
   return `Retrieved **${rows.length}** row(s) from the active database.`
 }
 
+function detectCopilotAnalyticalIntent(query) {
+  const q = String(query || '').toLowerCase()
+  if (/\b(why|reason|cause|driver|drop|decreas|declin|fell|shrink)/.test(q) && /\b(profit|margin|sales|revenue|income|order)/.test(q)) {
+    return { type: 'root_cause', metric: /\b(sales|revenue|order)/.test(q) && !/\bprofit|margin/.test(q) ? 'revenue' : 'profit' }
+  }
+  if (/\b(losing money|loss|bleeding|negative margin|unprofitable|refund|leakage)/.test(q)) {
+    return { type: 'loss_detection' }
+  }
+  if (/\b(financially healthy|financial health|business health|how is my business|overall.*perform|perform.*overall|p&l|profit and loss|actual profit|net profit)/.test(q)) {
+    return { type: 'financial_health' }
+  }
+  if (/\b(biggest expense|largest expense|top expense|where is my money going|expenses increasing|cost breakdown|cost structure)/.test(q)) {
+    return { type: 'expense_analysis' }
+  }
+  if (/\b(unusual|anomal|spike|weird|fraud|suspicious|outlier)/.test(q)) {
+    return { type: 'anomaly_scan' }
+  }
+  if (/\b(forecast|predict|next month|projection|next quarter|expected revenue)/.test(q)) {
+    return { type: 'forecast' }
+  }
+  if (/\b(opportunit|missing|expand|cross-sell|bundle|upsell)/.test(q)) {
+    return { type: 'opportunities' }
+  }
+  if (/\b(what should i do|improve my business|increase profitability|recommend|action plan|next goal|optimize)/.test(q)) {
+    return { type: 'prescriptive' }
+  }
+  if (/\b(retention|churn|leaving|at-risk|rfm|lifetime value|clv|ltv|most valuable customer)/.test(q)) {
+    return { type: 'customer_intel' }
+  }
+  if (/\b(bottleneck|inefficient|wasting resources|inventory|stockout|overstock|cycle time|sla|productivity)/.test(q)) {
+    return { type: 'operations' }
+  }
+  return null
+}
+
+async function runIntentAnalyticalEngine(intent, ctx, req) {
+  if (!intent) return null
+  if (intent.type === 'root_cause') {
+    const rca = await computeRootCauseAnalysis(ctx, { metric: intent.metric })
+    if (!rca.supported) return null
+    const chartData = (rca.topNegativeDrivers.length ? rca.topNegativeDrivers : rca.profitBridge.map((b) => ({ segment: b.step, delta: b.value }))).map((d) => ({
+      driver: d.segment || d.step,
+      impact: d.delta
+    }))
+    return {
+      answer: `${rca.explanation}\n\n- **Baseline (${rca.baselinePeriod})**: ${rca.baselineValue.toLocaleString()}\n- **Current (${rca.currentPeriod})**: ${rca.currentValue.toLocaleString()}\n- **Net Change**: ${rca.delta >= 0 ? '+' : ''}${rca.delta.toLocaleString()} (${rca.deltaPct !== null ? `${rca.deltaPct >= 0 ? '+' : ''}${rca.deltaPct}%` : 'N/A'})`,
+      visualization: {
+        type: 'bar',
+        title: `Root-Cause Drivers (${rca.baselinePeriod} → ${rca.currentPeriod})`,
+        xKey: 'driver',
+        series: [{ dataKey: 'impact', label: 'Impact ($)' }],
+        valueFormat: 'currency',
+        data: chartData
+      },
+      table: { columns: ['driver', 'impact'], rows: chartData },
+      engine: 'rootCauseEngine'
+    }
+  }
+  if (intent.type === 'financial_health' || intent.type === 'loss_detection' || intent.type === 'expense_analysis') {
+    const fin = await computeFinancialHealth(ctx)
+    if (!fin.supported) return null
+    if (intent.type === 'loss_detection') {
+      const losers = fin.lossDetection.lossMakingItems.slice(0, 10)
+      const fallbackLeak = fin.lossDetection.highRefundItems.slice(0, 10)
+      const rows = (losers.length ? losers : fallbackLeak).map((it) => ({
+        item: it.name,
+        revenue: it.revenue,
+        profit: it.profit,
+        refunds: it.refunds,
+        margin_pct: it.marginPct
+      }))
+      const answer = losers.length > 0
+        ? `Detected **${losers.length}** loss-making product/service(s) and **$${fin.lossDetection.totalLossExposure.toLocaleString()}** total loss/leakage exposure (including **$${fin.summary.totalRefunds.toLocaleString()}** in refunds). Worst item: **${losers[0].name}** ($${losers[0].profit.toLocaleString()} profit, ${losers[0].marginPct}% margin).`
+        : `No negative-margin items detected. Total refunds are **$${fin.summary.totalRefunds.toLocaleString()}** and discounts are **$${fin.summary.totalDiscounts.toLocaleString()}**.`
+      return {
+        answer,
+        visualization: rows.length > 0 ? {
+          type: 'bar',
+          title: 'Loss & Margin Leakage by Item',
+          xKey: 'item',
+          series: [{ dataKey: losers.length ? 'profit' : 'refunds', label: losers.length ? 'Profit' : 'Refunds' }],
+          valueFormat: 'currency',
+          data: rows
+        } : null,
+        table: rows.length > 0 ? { columns: Object.keys(rows[0]), rows } : null,
+        engine: 'financialHealthEngine'
+      }
+    }
+    if (intent.type === 'expense_analysis') {
+      const exps = fin.biggestExpenses.slice(0, 10)
+      const answer = exps.length > 0
+        ? `Total costs/expenses are **$${fin.summary.totalExpenses.toLocaleString()}** (${fin.summary.expenseRatioPct}% of net revenue${fin.summary.expenseGrowthPct !== null ? `, ${fin.summary.expenseGrowthPct >= 0 ? '+' : ''}${fin.summary.expenseGrowthPct}% MoM` : ''}). Top expense category: **${exps[0].category}** at **$${exps[0].amount.toLocaleString()}** (${exps[0].sharePct}% share).`
+        : `No explicit cost or expense columns were found in the active tables.`
+      return {
+        answer,
+        visualization: exps.length > 0 ? {
+          type: 'bar',
+          title: 'Biggest Expenses by Category',
+          xKey: 'category',
+          series: [{ dataKey: 'amount', label: 'Amount' }],
+          valueFormat: 'currency',
+          data: exps
+        } : null,
+        table: exps.length > 0 ? { columns: ['category', 'amount', 'sharePct', 'momGrowthPct'], rows: exps } : null,
+        engine: 'financialHealthEngine'
+      }
+    }
+    const s = fin.summary
+    const answer = `**Financial Health Score: ${fin.financialHealthScore}/100 (${fin.healthGrade})**\n- **Net Revenue**: $${s.netRevenue.toLocaleString()}${s.revenueGrowthPct !== null ? ` (${s.revenueGrowthPct >= 0 ? '+' : ''}${s.revenueGrowthPct}% MoM)` : ''}\n- **Total Expenses**: $${s.totalExpenses.toLocaleString()}\n- **Net Profit**: $${s.netProfit.toLocaleString()} (**${s.netMarginPct}%** net margin)\n- **Loss/Leakage Exposure**: $${fin.lossDetection.totalLossExposure.toLocaleString()}`
+    return {
+      answer,
+      visualization: fin.pnlTimeline.length > 0 ? {
+        type: 'line',
+        title: 'Monthly Revenue vs Net Profit',
+        xKey: 'period',
+        series: [{ dataKey: 'revenue', label: 'Revenue' }, { dataKey: 'netProfit', label: 'Net Profit' }],
+        valueFormat: 'currency',
+        data: fin.pnlTimeline
+      } : null,
+      table: fin.pnlTimeline.length > 0 ? { columns: ['period', 'revenue', 'totalCosts', 'netProfit', 'netMarginPct'], rows: fin.pnlTimeline } : null,
+      engine: 'financialHealthEngine'
+    }
+  }
+  if (intent.type === 'anomaly_scan') {
+    const scan = await scanBusinessAnomalies(ctx, { persist: true })
+    const rows = scan.alerts.slice(0, 15).map((a) => ({ severity: a.severity, category: a.category, title: a.title, description: a.description }))
+    return {
+      answer: scan.alerts.length > 0
+        ? `Detected **${scan.summary.total}** unusual activities (**${scan.summary.high}** high severity, **${scan.summary.warning}** warnings). Top alert: **${scan.alerts[0].title}** — ${scan.alerts[0].description}`
+        : `No statistical time-series or behavioral anomalies detected across the active workspace.`,
+      visualization: rows.length > 0 ? { type: 'table', title: 'Detected Business Anomalies', columns: ['severity', 'category', 'title', 'description'], data: rows } : null,
+      table: rows.length > 0 ? { columns: ['severity', 'category', 'title', 'description'], rows } : null,
+      engine: 'anomalyEngine'
+    }
+  }
+  if (intent.type === 'forecast') {
+    const salesModel = pickTableForDomain(ctx.semanticModel, ['sales', 'general'])
+    const dateCol = salesModel?.roles?.date
+    const revCol = salesModel?.roles?.revenue || salesModel?.roles?.profit
+    if (!salesModel || !dateCol || !revCol) return null
+    const fc = await computeTimeSeriesForecast({ target: ctx.target, tableName: salesModel.tableName, dateColumn: dateCol, metricColumn: revCol, horizon: 3 })
+    if (!fc.supported) return null
+    const chartRows = fc.timeline.map((t) => ({ period: t.period, actual: t.actual, forecast: t.forecast }))
+    return {
+      answer: `Using **${fc.selectedModel.label}**, next period (**${fc.summary.nextPeriod}**) ${revCol} is projected at **$${fc.summary.nextPeriodForecast.toLocaleString()}** (${fc.summary.nextPeriodChangePct >= 0 ? '+' : ''}${fc.summary.nextPeriodChangePct}% vs ${fc.summary.lastActualPeriod}). 3-month projected total: **$${fc.summary.projectedHorizonTotal.toLocaleString()}**.`,
+      visualization: {
+        type: 'line',
+        title: `${revCol} Forecast (${fc.selectedModel.label})`,
+        xKey: 'period',
+        series: [{ dataKey: 'actual', label: 'Actual' }, { dataKey: 'forecast', label: 'Forecast' }],
+        valueFormat: 'currency',
+        data: chartRows
+      },
+      table: { columns: ['period', 'actual', 'forecast'], rows: chartRows },
+      engine: 'forecastEngine'
+    }
+  }
+  if (intent.type === 'customer_intel') {
+    const cust = await computeCustomerIntelligence(ctx)
+    if (!cust.supported) return null
+    const s = cust.summary
+    return {
+      answer: `Analyzed **${s.totalCustomers}** customers: **${s.repeatPurchaseRatePct}%** repeat-purchase rate, **${s.retentionRatePct}%** retention, **$${s.avgClv.toLocaleString()}** average CLV, and **${s.atRiskVipCount}** At-Risk VIPs. Top segment by revenue: **${cust.rfmSegments[0]?.segment}** ($${cust.rfmSegments[0]?.revenue.toLocaleString()}).`,
+      visualization: {
+        type: 'bar',
+        title: 'Customer RFM Segments by Revenue',
+        xKey: 'segment',
+        series: [{ dataKey: 'revenue', label: 'Revenue' }],
+        valueFormat: 'currency',
+        data: cust.rfmSegments
+      },
+      table: { columns: ['customerName', 'segment', 'frequency', 'recencyDays', 'monetary'], rows: cust.topCustomers.slice(0, 12) },
+      engine: 'customerIntelEngine'
+    }
+  }
+  if (intent.type === 'operations') {
+    const ops = await computeOperationsEfficiency(ctx)
+    if (!ops.supported) return null
+    const bits = []
+    if (ops.inventory.available) bits.push(`**Inventory**: ${ops.inventory.summary.stockoutRiskCount} stockout-risk SKU(s), ${ops.inventory.summary.overstockCount} overstocked ($${ops.inventory.summary.totalStockValue.toLocaleString()} total stock value).`)
+    if (ops.bottlenecks.available) bits.push(`**Cycle Time**: Avg ${ops.bottlenecks.summary.avgCycleTimeDays ?? 'N/A'} days (P90: ${ops.bottlenecks.summary.p90CycleTimeDays ?? 'N/A'} days, SLA breach rate: ${ops.bottlenecks.summary.slaBreachPct ?? 0}%).`)
+    if (ops.qualityEfficiency.available) bits.push(`**Waste/Defects**: ${ops.qualityEfficiency.summary.ratePct}% rate across ${ops.qualityEfficiency.summary.totalWasteOrDefects} units.`)
+    const chartData = ops.bottlenecks.supplierPerformance.length > 0
+      ? ops.bottlenecks.supplierPerformance
+      : ops.productivity.leaderboard
+    return {
+      answer: bits.join('\n- ') || 'Operational metrics computed.',
+      visualization: chartData.length > 0 ? {
+        type: 'bar',
+        title: ops.bottlenecks.supplierPerformance.length > 0 ? 'Supplier Lead Times (Days)' : `Output by ${ops.productivity.dimension}`,
+        xKey: ops.bottlenecks.supplierPerformance.length > 0 ? 'supplier' : 'entity',
+        series: [{ dataKey: ops.bottlenecks.supplierPerformance.length > 0 ? 'avgLeadTime' : 'output', label: 'Metric' }],
+        valueFormat: 'number',
+        data: chartData
+      } : null,
+      table: chartData.length > 0 ? { columns: Object.keys(chartData[0]), rows: chartData } : null,
+      engine: 'operationsEngine'
+    }
+  }
+  if (intent.type === 'opportunities' || intent.type === 'prescriptive') {
+    const [financial, rootCause, anomalies, customerIntel, operations] = await Promise.all([
+      computeFinancialHealth(ctx),
+      computeRootCauseAnalysis(ctx, { metric: 'profit' }),
+      scanBusinessAnomalies(ctx, { persist: false }),
+      computeCustomerIntelligence(ctx),
+      computeOperationsEfficiency(ctx)
+    ])
+    const opps = detectBusinessOpportunities({ financial, customerIntel, operations })
+    if (intent.type === 'opportunities') {
+      const rows = opps.opportunities.map((o) => ({ type: o.type, title: o.title, estimatedMonthlyUpside: o.estimatedMonthlyUpside, evidence: o.evidence }))
+      return {
+        answer: opps.opportunities.length > 0
+          ? `Found **${opps.totalOpportunities}** growth/margin opportunities totaling **$${opps.totalEstimatedUpside.toLocaleString()}** estimated upside. Top opportunity: **${opps.opportunities[0].title}** — ${opps.opportunities[0].evidence}`
+          : 'No clear uncaptured margin or cross-sell gaps detected in the current dataset.',
+        visualization: rows.length > 0 ? {
+          type: 'bar',
+          title: 'Estimated Upside by Opportunity',
+          xKey: 'title',
+          series: [{ dataKey: 'estimatedMonthlyUpside', label: 'Estimated Upside ($)' }],
+          valueFormat: 'currency',
+          data: rows
+        } : null,
+        table: rows.length > 0 ? { columns: ['type', 'title', 'estimatedMonthlyUpside', 'evidence'], rows } : null,
+        engine: 'opportunityEngine'
+      }
+    }
+    const plan = await generatePrescriptivePlan({ req, financial, rootCause, anomalies, customerIntel, operations, opportunities: opps })
+    const rows = plan.actions.map((a) => ({ priority: a.priority, area: a.area, title: a.title, estimatedImpact: a.estimatedImpact, action: a.action }))
+    return {
+      answer: `${plan.executiveSummary}\n\n` + plan.actions.slice(0, 4).map((a, i) => `${i + 1}. **[${a.priority}] ${a.title}** (~$${a.estimatedImpact.toLocaleString()} impact): ${a.action}`).join('\n'),
+      visualization: rows.length > 0 ? {
+        type: 'bar',
+        title: 'Prioritized Actions by Estimated Impact',
+        xKey: 'title',
+        series: [{ dataKey: 'estimatedImpact', label: 'Estimated Impact ($)' }],
+        valueFormat: 'currency',
+        data: rows
+      } : null,
+      table: rows.length > 0 ? { columns: ['priority', 'area', 'title', 'estimatedImpact', 'action'], rows } : null,
+      engine: 'prescriptiveEngine'
+    }
+  }
+  return null
+}
+
 // ─── Structured Business Copilot Endpoint ─────────────────────────────────────
 
 router.post('/copilot-query', async (req, res) => {
@@ -399,29 +654,57 @@ router.post('/copilot-query', async (req, res) => {
     return res.status(400).json({ error: 'Query is required.' })
   }
 
-  // Enforce explicit multi-source compatibility when multiple sources are selected
-  let effectiveSourceId = sourceId
-  if (Array.isArray(sourceIds) && sourceIds.length > 1) {
-    const loaded = []
-    for (const sid of sourceIds) {
-      const s = await getBusinessSource(workspaceId, sid, userId, false)
-      if (s) loaded.push(s)
-    }
-    const compat = validateMultiSourceSelection(loaded)
-    if (!compat.compatible) {
-      return res.status(400).json({ error: compat.warning })
-    }
-    effectiveSourceId = effectiveSourceId || sourceIds[0]
-  } else if (!effectiveSourceId && Array.isArray(sourceIds) && sourceIds.length === 1) {
-    effectiveSourceId = sourceIds[0]
-  }
-
-  let target
+  let ctx = null
   try {
-    target = await resolveExecutionTarget({ workspaceId, userId, sourceId: effectiveSourceId, connectionId, dbConfig })
+    ctx = await resolveBusinessExecutionContext({
+      workspaceId,
+      userId,
+      sourceId,
+      sourceIds,
+      connectionId,
+      dbConfig
+    })
   } catch (err) {
     return res.status(400).json({ error: err.message })
   }
+
+  const target = ctx.target
+  const effectiveSourceId = ctx.sourceId
+
+  try {
+    // 0. Check Analytical Intent Router (Root-Cause, Financial Health, Loss, Anomalies, Forecast, RFM, Ops, Prescriptive)
+    const analyticalIntent = detectCopilotAnalyticalIntent(query)
+    if (analyticalIntent && ctx.tables.length > 0) {
+      try {
+        const engineOutcome = await runIntentAnalyticalEngine(analyticalIntent, ctx, req)
+        if (engineOutcome) {
+          return res.json({
+            success: true,
+            answer: engineOutcome.answer,
+            visualization: engineOutcome.visualization,
+            table: engineOutcome.table,
+            sql: null,
+            sqlQuery: null,
+            error: null,
+            metadata: {
+              source: ctx.isFederated ? 'duckdb_federated' : target.kind,
+              dialect: target.dialect || 'SQLite',
+              analyticalEngine: engineOutcome.engine,
+              intent: analyticalIntent.type,
+              rowCount: engineOutcome.table?.rows?.length || 0,
+              executionStatus: 'analytical_engine',
+              tables: ctx.tables.map((t) => t.name),
+              relationshipsCount: ctx.relationships.length
+            },
+            relationships: ctx.relationships.slice(0, 10),
+            confidence: 0.96,
+            provider: engineOutcome.engine
+          })
+        }
+      } catch (intentErr) {
+        console.warn('Analytical intent fallback to SQL planner:', intentErr.message)
+      }
+    }
 
   // 1. Retrieve persistent Business RAG chunks + optional Python ChromaDB chunks & inspect live schema
   const scopedSourceIds = Array.isArray(sourceIds) && sourceIds.length > 0
@@ -710,6 +993,9 @@ Rules:
     confidence: executedSql ? 0.94 : 0.72,
     provider: llm?.provider || 'heuristic'
   })
+  } finally {
+    await ctx?.close?.()
+  }
 })
 
 export default router

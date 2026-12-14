@@ -17,6 +17,7 @@ import {
 } from './businessDb.js'
 import { resolveExecutionTarget, executeReadOnlyForTarget } from './connectors/connectorRegistry.js'
 import { validateMultiSourceSelection } from './analysisEngine.js'
+import { resolveBusinessExecutionContext } from './federatedQueryEngine.js'
 
 const router = express.Router()
 
@@ -583,26 +584,20 @@ router.post('/dashboard/query', async (req, res) => {
     filters = {}
   } = req.body || {}
 
+  let ctx = null
   try {
-    let effectiveSourceId = sourceId
-    if (Array.isArray(sourceIds) && sourceIds.length > 1) {
-      const loaded = []
-      for (const sid of sourceIds) {
-        const s = await getBusinessSource(workspaceId, sid, userId, false)
-        if (s) loaded.push(s)
-      }
-      const compat = validateMultiSourceSelection(loaded)
-      if (!compat.compatible) {
-        return res.status(400).json({ error: compat.warning })
-      }
-      effectiveSourceId = effectiveSourceId || sourceIds[0]
-    } else if (!effectiveSourceId && Array.isArray(sourceIds) && sourceIds.length === 1) {
-      effectiveSourceId = sourceIds[0]
-    }
-
-    const target = await resolveExecutionTarget({ workspaceId, userId, sourceId: effectiveSourceId, connectionId, dbConfig })
+    ctx = await resolveBusinessExecutionContext({
+      workspaceId,
+      userId,
+      sourceId,
+      sourceIds,
+      connectionId,
+      dbConfig
+    })
+    const effectiveSourceId = ctx.sourceId
+    const target = ctx.target
     const dialect = target.dialect || 'SQLite'
-    const tables = await introspectSchemaAndSamples(target)
+    const tables = ctx.tables?.length ? ctx.tables : await introspectSchemaAndSamples(target)
 
     if (tables.length === 0) {
       const pinned = await listPinnedCharts(workspaceId, userId)
@@ -1023,7 +1018,10 @@ router.post('/dashboard/query', async (req, res) => {
     })
   } catch (err) {
     console.error('Business dashboard query error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to execute dashboard query.' })
+    const status = /not found|incompatible|do not share/i.test(err?.message || '') ? 400 : 500
+    return res.status(status).json({ error: err.message || 'Failed to execute dashboard query.' })
+  } finally {
+    await ctx?.close?.()
   }
 })
 

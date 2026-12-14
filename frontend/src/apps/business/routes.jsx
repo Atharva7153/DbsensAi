@@ -9,6 +9,9 @@ import BusinessInsights from './pages/BusinessInsights'
 import BusinessCopilot from './pages/BusinessCopilot'
 import MetricGlossary from './pages/MetricGlossary'
 import BusinessDataExplorer from './pages/BusinessDataExplorer'
+import BusinessFinancialHealth from './pages/BusinessFinancialHealth'
+import BusinessCustomerOps from './pages/BusinessCustomerOps'
+import BusinessStrategy from './pages/BusinessStrategy'
 import { BusinessFilterProvider } from './context/BusinessFilterContext'
 
 function BusinessFilterOutlet() {
@@ -35,6 +38,30 @@ export function renderBusinessRoutes() {
           element={
             <BusinessLayout>
               <BusinessIntel />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/financial-health"
+          element={
+            <BusinessLayout>
+              <BusinessFinancialHealth />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/customers-ops"
+          element={
+            <BusinessLayout>
+              <BusinessCustomerOps />
+            </BusinessLayout>
+          }
+        />
+        <Route
+          path="/strategy"
+          element={
+            <BusinessLayout>
+              <BusinessStrategy />
             </BusinessLayout>
           }
         />
