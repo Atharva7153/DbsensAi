@@ -20,13 +20,14 @@ import { BarChart3 } from 'lucide-react'
 
 const SERIES_COLORS = ['#E50914', '#38bdf8', '#34d399', '#f59e0b', '#a855f7', '#fb7185', '#22d3ee']
 
-export function formatChartValue(value, valueFormat = 'number') {
+export function formatChartValue(value, valueFormat = 'number', currencySymbol = '$') {
   const num = Number(value)
   if (!Number.isFinite(num)) return String(value ?? '—')
   if (valueFormat === 'currency') {
-    if (Math.abs(num) >= 1_000_000) return `$${(num / 1_000_000).toFixed(2)}M`
-    if (Math.abs(num) >= 1_000) return `$${num.toLocaleString('en-US', { maximumFractionDigits: 1 })}`
-    return `$${num.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+    const sym = currencySymbol || '$'
+    if (Math.abs(num) >= 1_000_000) return `${sym}${(num / 1_000_000).toFixed(2)}M`
+    if (Math.abs(num) >= 1_000) return `${sym}${num.toLocaleString('en-US', { maximumFractionDigits: 1 })}`
+    return `${sym}${num.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
   }
   if (valueFormat === 'percent') {
     return `${num.toFixed(1)}%`
@@ -40,7 +41,7 @@ function formatXAxisTick(val) {
   return s.length > 18 ? `${s.slice(0, 16)}…` : s
 }
 
-function CustomTooltip({ active, payload, label, valueFormat, series = [] }) {
+function CustomTooltip({ active, payload, label, valueFormat, series = [], currencySymbol = '$' }) {
   if (!active || !payload || !payload.length) return null
   return (
     <div className="bg-dark-900 border border-white/15 rounded-lg px-3.5 py-2.5 shadow-xl text-xs">
@@ -56,7 +57,7 @@ function CustomTooltip({ active, payload, label, valueFormat, series = [] }) {
                 {entry.name || entry.dataKey}
               </span>
               <span className="font-mono font-semibold text-white">
-                {formatChartValue(entry.value, itemFormat)}
+                {formatChartValue(entry.value, itemFormat, currencySymbol)}
               </span>
             </div>
           )
@@ -101,6 +102,7 @@ export default function BusinessChartRenderer({
 
   const chartType = String(chart?.type || chart?.chartType || 'bar').toLowerCase()
   const valueFormat = chart?.valueFormat || 'number'
+  const currencySymbol = chart?.currencySymbol || '$'
 
   // Render structured table when visualization type is 'table'
   if (chartType === 'table') {
@@ -172,7 +174,7 @@ export default function BusinessChartRenderer({
                 <Cell key={idx} fill={SERIES_COLORS[idx % SERIES_COLORS.length]} />
               ))}
             </Pie>
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} currencySymbol={currencySymbol} />} />
             <Legend wrapperStyle={{ fontSize: '11px', color: '#D1D5DB' }} />
           </PieChart>
         </ResponsiveContainer>
@@ -191,9 +193,9 @@ export default function BusinessChartRenderer({
               stroke="#9CA3AF"
               fontSize={11}
               tickLine={false}
-              tickFormatter={(v) => formatChartValue(v, valueFormat)}
+              tickFormatter={(v) => formatChartValue(v, valueFormat, currencySymbol)}
             />
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} currencySymbol={currencySymbol} />} />
             {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
             {series.map((s, idx) => (
               <Line
@@ -224,9 +226,9 @@ export default function BusinessChartRenderer({
               stroke="#9CA3AF"
               fontSize={11}
               tickLine={false}
-              tickFormatter={(v) => formatChartValue(v, valueFormat)}
+              tickFormatter={(v) => formatChartValue(v, valueFormat, currencySymbol)}
             />
-            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
+            <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} currencySymbol={currencySymbol} />} />
             {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
             {series.map((s, idx) => {
               const color = SERIES_COLORS[idx % SERIES_COLORS.length]
@@ -259,9 +261,9 @@ export default function BusinessChartRenderer({
             stroke="#9CA3AF"
             fontSize={11}
             tickLine={false}
-            tickFormatter={(v) => formatChartValue(v, valueFormat)}
+            tickFormatter={(v) => formatChartValue(v, valueFormat, currencySymbol)}
           />
-          <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} />} />
+          <Tooltip content={<CustomTooltip valueFormat={valueFormat} series={series} currencySymbol={currencySymbol} />} />
           {series.length > 1 && <Legend wrapperStyle={{ fontSize: '11px' }} />}
           {series.map((s, idx) => (
             <Bar
