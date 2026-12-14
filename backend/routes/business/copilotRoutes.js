@@ -257,6 +257,21 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
     return { visualization: null, table: tablePayload }
   }
 
+  const qLower = String(query || '').toLowerCase()
+  const wantsChartExplicitly = /\b(chart|plot|graph|visualiz|bar\s*chart|line\s*chart|pie\s*chart|donut|area\s*chart|histogram|diagram)\b/i.test(qLower)
+  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|scheme|bogo|buy\s*\d+\s*get\s*\d+|discount|promo|campaign|footfall|how\s+can\s+i|how\s+do\s+i|should\s+i|explain|meaning|definition|hello|hi|hey)\b/i.test(qLower)
+  const isNaturalChartQuery = /\b(by\s+[a-z0-9_]+|trend|monthly|weekly|yearly|over\s+time|breakdown|distribution|compare|comparison|top\s+\d+|bottom\s+\d+|share|proportion|per\s+[a-z0-9_]+)\b/i.test(qLower)
+  const aiRecommendedType = String(aiPlan?.recommendedChartType || '').toLowerCase()
+
+  if (!wantsChartExplicitly) {
+    if (aiRecommendedType === 'none' || isAdvisoryOrWhatIf) {
+      return { visualization: null, table: tablePayload }
+    }
+    if (!['bar', 'line', 'area', 'pie', 'table'].includes(aiRecommendedType) && !isNaturalChartQuery) {
+      return { visualization: null, table: tablePayload }
+    }
+  }
+
   // Explicitly tabular or no chartable non-ID numeric metrics
   if (isTableRequested(query) || chartableNumericCols.length === 0) {
     return {
@@ -921,13 +936,19 @@ router.post('/copilot-query', async (req, res) => {
   let aiPlan = null
   let llmReachable = false
   let llmUnavailable = false
+  let llmErrorMsg = null
   let usedHeuristic = false
   try {
     llm = getLLMClient(req)
-  } catch {
+  } catch (err) {
     llm = null
     llmUnavailable = true
+    llmErrorMsg = err?.message || 'LLM client unavailable'
   }
+
+  const qLower = String(query || '').toLowerCase()
+  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|scheme|bogo|buy\s*\d+\s*get\s*\d+|discount|promo|campaign|footfall|elasticity|strategy|should\s+i|how\s+can\s+i|how\s+do\s+i|explain|help|hello|hi|hey)\b/i.test(qLower)
+  const isSimpleHeuristicQuery = /\b(by\s+[a-z0-9_]+|trend|monthly|top\s+\d+|show\s+revenue|show\s+sales|show\s+total)\b/i.test(qLower) && !isAdvisoryOrWhatIf
 
   const dialect = target.dialect || 'SQLite'
   const historySnippet = (Array.isArray(chatHistory) ? chatHistory : [])
@@ -985,7 +1006,8 @@ Rules:
 - If the user asks a follow-up ("filter that", "top 5", "break down by month", "compare with..."), refine Previous SQL using DISCOVERED TABLE RELATIONSHIPS when joining.
 - Aggregate metrics cleanly (SUM, COUNT, AVG) with clear snake_case aliases (e.g. total_revenue, order_count).
 - For monthly/time trends in SQLite use substr(CAST(date_col AS TEXT), 1, 7) AS month (and appropriate dialect syntax otherwise), ordered chronologically ASC.
-- For greetings or pure schema/glossary explanations where SQL adds no value, set needsSql=false and recommendedChartType="none".`
+- For greetings, pure schema/glossary explanations, or advisory/what-if strategy questions where SQL adds no value, set needsSql=false and recommendedChartType="none".
+- Chart rule: ONLY recommend a chart ("bar", "line", "area", "pie") when the user explicitly asks for a chart/plot/graph OR the question asks for a multi-group aggregation/trend/comparison (e.g. "revenue by region", "monthly sales", "top 10 products"). Set recommendedChartType="none" for conversational Q&A, single-number lookups, and what-if/strategy questions unless a chart is explicitly requested.`
 
     try {
       const resp = await llm.chat.completions.create({
@@ -1003,6 +1025,7 @@ Rules:
       console.warn('Copilot planner LLM error:', err.message)
       aiPlan = null
       llmUnavailable = true
+      llmErrorMsg = err.message
     }
 
     // Focused raw-SQL recovery (mirrors DBSense AI /api/rag-query) if JSON parsing failed
@@ -1045,10 +1068,11 @@ User Question: ${query}`
   }
 
   const explicitNoSql = Boolean(aiPlan && aiPlan.needsSql === false && !aiPlan.sql)
+  const isAuthError = Boolean(llmErrorMsg && /401|invalid_api_key|api key|unauthorized|GROQ_API_KEY/i.test(llmErrorMsg))
 
-  // Only use deterministic heuristic SQL when the LLM is unavailable/unconfigured (e.g. offline/CI)
+  // Only use deterministic heuristic SQL when the LLM is unavailable/unconfigured AND the query is a direct SQL-compatible breakdown/trend
   if (!explicitNoSql && (!aiPlan || !aiPlan.sql) && (llmUnavailable || !llm || tables.length === 0)) {
-    if (tables.length > 0) {
+    if (tables.length > 0 && isSimpleHeuristicQuery) {
       aiPlan = { ...(aiPlan || {}), ...buildHeuristicFollowUpSql(query, previousSql, tables) }
       usedHeuristic = true
     }
@@ -1123,8 +1147,8 @@ User Question: ${query}`
       }
     }
 
-    // Only fall back to heuristic SQL if the LLM was unreachable/unconfigured (never override a live LLM failure with unrelated rows)
-    if (sqlError && !executedSql && llmUnavailable) {
+    // Only fall back to heuristic SQL if the LLM was unreachable/unconfigured AND query fits a direct breakdown/trend
+    if (sqlError && !executedSql && llmUnavailable && isSimpleHeuristicQuery) {
       const fallbackPlan = buildHeuristicFollowUpSql(query, previousSql, tables)
       if (fallbackPlan?.sql) {
         const fbCheck = sanitizeAndValidateSelectSql(fallbackPlan.sql, 200)
@@ -1143,6 +1167,10 @@ User Question: ${query}`
     }
   } else if (!explicitNoSql && llm && llmReachable && tables.length > 0 && !sqlError) {
     sqlError = 'Could not construct a valid SQL query for this question. Please rephrase with specific table or column names.'
+  } else if (!explicitNoSql && llmUnavailable && !aiPlan?.sql) {
+    sqlError = isAuthError
+      ? 'Groq API key is missing or invalid (401). Set a valid GROQ_API_KEY in .env or enable USE_LOCAL_LLM=true for Ollama.'
+      : (llmErrorMsg || 'LLM service is unavailable.')
   }
 
   // 4. Backend chart validation & selection
@@ -1190,7 +1218,19 @@ ${schemaPrompt}`
       answer = aiPlan?.answerPrefix || 'Ask a question about your tables, metrics, or trends.'
     }
   } else if (sqlError && !executedSql) {
-    answer = `I could not execute a valid SQL query against the active dataset (${sqlError}). Try referencing an exact column from your active tables or inspect the RAG Index above.`
+    if (isAdvisoryOrWhatIf) {
+      let baselineSummary = ''
+      try {
+        const fin = await computeFinancialHealth(ctx)
+        if (fin?.supported) {
+          baselineSummary = `\n\n**Dataset Baseline (${ctx.tables[0]?.name || 'Active Data'}):**\n- **Net Revenue**: $${fin.summary.netRevenue.toLocaleString()}\n- **Expenses / COGS**: $${fin.summary.totalExpenses.toLocaleString()}\n- **Net Profit**: $${fin.summary.netProfit.toLocaleString()} (**${fin.summary.netMarginPct}%** net margin)`
+        }
+      } catch {}
+      const colNames = (tables[0]?.columns || []).map((c) => c.name).slice(0, 12).join(', ')
+      answer = `I cannot run full custom AI scenario reasoning right now because **${sqlError}**${baselineSummary}\n\n- **Active Columns (${tables[0]?.name || 'dataset'})**: ${colNames || 'N/A'}\n- **Note on What-If / BOGO Modeling**: A Buy-1-Get-1-Free scheme halves effective revenue per unit (-50% realized unit price), so footfall/units must **at least double (+100% volume)** just to match top-line revenue—and even more to preserve profit unless gross margin exceeds 50%. Configure a valid \`GROQ_API_KEY\` in \`.env\` (or local Ollama) to get tailored AI answers against your dataset.`
+    } else {
+      answer = `Unable to answer with AI right now: **${sqlError}**.`
+    }
   } else if (llm && llmReachable && rows.length > 0) {
     try {
       const resultsPreview = JSON.stringify(rows.slice(0, 40)).slice(0, 4000)
