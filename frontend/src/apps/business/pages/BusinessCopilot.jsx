@@ -18,25 +18,15 @@ import {
   BookOpen,
   Layers,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Table as TableIcon
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip
-} from 'recharts'
 import { apiGet, apiPost } from '../../../shared/lib/apiClient'
 import { loadAnalysis, saveAnalysis } from '../../../shared/lib/analysisState'
 import { useBusinessFilters } from '../context/BusinessFilterContext'
-import BusinessChartRenderer, { formatChartValue } from '../components/BusinessChartRenderer'
+import BusinessChartRenderer from '../components/BusinessChartRenderer'
 
 const CHAT_HISTORY_KEY = 'dbsense_business_copilot_history'
 
@@ -104,15 +94,32 @@ function extractKeyValueMetricsFromAnswer(answerText) {
 function deriveChartFromResponse(data, userQuery) {
   if (!data) return null
 
+  // Respect explicit backend decision when visualization is omitted/none
+  if (
+    Object.prototype.hasOwnProperty.call(data, 'visualization') &&
+    (data.visualization === null || data.visualization?.type === 'none')
+  ) {
+    return null
+  }
+
   if (data.visualization && data.visualization.type !== 'none' && Array.isArray(data.visualization.data) && data.visualization.data.length > 0) {
     const viz = data.visualization
+    const vizType = String(viz.type || viz.chartType || 'bar').toLowerCase()
+    if (vizType === 'table') {
+      return {
+        ...viz,
+        id: viz.id || `copilot_table_${Date.now()}`,
+        type: 'table',
+        columns: viz.columns?.length ? viz.columns : Object.keys(viz.data[0] || {})
+      }
+    }
     const xKey = viz.xKey || Object.keys(viz.data[0] || {})[0] || 'name'
     const yKey = viz.series?.[0]?.dataKey || Object.keys(viz.data[0] || {}).find((k) => k !== xKey) || 'value'
     const isTime = /(date|month|year|quarter|week|day|period|time|trend)/i.test(`${xKey} ${userQuery || ''}`)
     return {
       ...viz,
       id: viz.id || `copilot_chart_${Date.now()}`,
-      type: ['bar', 'line', 'pie', 'area'].includes(viz.type) ? viz.type : isTime ? 'line' : 'bar',
+      type: ['bar', 'line', 'pie', 'donut', 'area'].includes(vizType) ? vizType : isTime ? 'line' : 'bar',
       xKey,
       yKey,
       series: viz.series?.length ? viz.series : [{ dataKey: yKey, label: yKey }]
@@ -145,10 +152,19 @@ function deriveChartFromResponse(data, userQuery) {
   const keys = Object.keys(first)
   if (keys.length < 2) return null
 
-  const numericKeys = keys.filter((k) =>
-    candidateRows.slice(0, 12).some((r) => parseNumLoose(r?.[k]) !== null)
+  const isIdKey = (k) => /^(id|.*_id|pk|sku|zip|postal_code)$/i.test(String(k || '').trim())
+  const numericKeys = keys.filter(
+    (k) => !isIdKey(k) && candidateRows.slice(0, 12).some((r) => parseNumLoose(r?.[k]) !== null)
   )
-  if (numericKeys.length === 0) return null
+  if (numericKeys.length === 0) {
+    return {
+      id: `copilot_table_${Date.now()}`,
+      title: String(userQuery || '').slice(0, 60) || 'Query Results',
+      type: 'table',
+      columns: keys,
+      data: candidateRows.slice(0, 50)
+    }
+  }
 
   const xKey =
     keys.find((k) => /(date|month|year|period|time)/i.test(k)) ||
@@ -157,7 +173,7 @@ function deriveChartFromResponse(data, userQuery) {
   const yKeys = numericKeys.filter((k) => k !== xKey).slice(0, 3)
   if (yKeys.length === 0) return null
 
-  const normalizedData = candidateRows.slice(0, 25).map((r) => {
+  const normalizedData = candidateRows.slice(0, 50).map((r) => {
     const out = { ...r, [xKey]: r?.[xKey] ?? 'N/A' }
     for (const yk of yKeys) {
       const n = parseNumLoose(r?.[yk])
@@ -169,12 +185,12 @@ function deriveChartFromResponse(data, userQuery) {
   const isTime = /(date|month|year|quarter|week|day|period|time|trend|monthly|timeline)/i.test(
     `${xKey} ${userQuery || ''}`
   )
-  const isCurrency = yKeys.some((k) => /(revenue|sales|amount|price|cost|profit|budget|income|value)/i.test(k))
+  const isCurrency = yKeys.some((k) => /(revenue|sales|amount|price|cost|profit|budget|income|gmv|arr|mrr|salary|fee|expense)/i.test(k))
 
   return {
     id: `copilot_chart_${Date.now()}`,
     title: data.visualization?.title || String(userQuery || '').slice(0, 60) || `${yKeys[0]} by ${xKey}`,
-    type: isTime ? 'line' : 'bar',
+    type: isTime && normalizedData.length >= 2 ? 'line' : 'bar',
     xKey,
     yKey: yKeys[0],
     series: yKeys.map((k) => ({
@@ -203,7 +219,11 @@ export default function BusinessCopilot() {
       return profTables.map((t) => ({
         name: t.tableName,
         records: t.rowCount,
-        columns: (t.columns || []).map((c) => c.name)
+        columns: (t.columns || []).map((c) =>
+          typeof c === 'string'
+            ? { name: c, type: 'TEXT' }
+            : { name: c.name, type: c.rawType || c.semanticType || c.type || 'TEXT' }
+        )
       }))
     }
     return analysis.tables || analysis.customData?.tables || []
@@ -222,6 +242,7 @@ export default function BusinessCopilot() {
   const [queryInput, setQueryInput] = useState('')
   const [isQuerying, setIsQuerying] = useState(false)
   const [expandedSqlIdx, setExpandedSqlIdx] = useState({})
+  const [expandedTableIdx, setExpandedTableIdx] = useState({})
   const [pinStates, setPinStates] = useState({}) // { [msgIdx]: 'pinning' | 'pinned' | 'error' }
   const [showRagDrawer, setShowRagDrawer] = useState(false)
   const [ragIndex, setRagIndex] = useState({ totalChunks: 0, byType: {}, chunks: [] })
@@ -340,77 +361,47 @@ export default function BusinessCopilot() {
       const lastSqlMsg = [...messages].reverse().find((m) => m.role === 'assistant' && m.sql)
       const previousColumns = (lastSqlMsg?.metadata?.columns || []).map((c) => c.name).filter(Boolean)
 
-      let response = null
-      try {
-        response = await apiPost(
-          '/api/business/copilot-query',
-          {
-            query: userQuery.trim(),
-            chatHistory: messages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
-            previousSql: lastSqlMsg?.sql || undefined,
-            previousColumns,
-            activeFilters: filters || undefined,
-            sourceId: activeSourceId || undefined,
-            sourceIds: selectedSourceIds,
-            connectionId: activeConnectionId || analysis.dbConfig?.connectionId || undefined,
-            dbConfig: analysis.dbConfig || undefined,
-            schemaContext: {
-              dataset: currentDatasetKey,
-              tablesCount: tables.length,
-              tables: tables.slice(0, 15).map((t) => ({
-                name: t.name,
-                records: t.records,
-                columns: t.columns
-              })),
-              glossaryMetrics: glossaryMetrics.map((m) => ({
-                metric_name: m.metric_name,
-                sql_expression: m.sql_expression,
-                owner_department: m.owner_department,
-                description: m.description,
-                verified_flag: m.verified_flag
-              })),
-              chunks: defaultCustomChunks.slice(0, 14)
-            }
-          },
-          { timeout: 60000 }
-        )
-      } catch {
-        response = null
-      }
-
-      if (!response?.data || (!response.data.answer && !response.data.rows && !response.data.data)) {
-        response = await apiPost(
-          '/api/rag-query',
-          {
-            query: userQuery.trim(),
-            chatHistory: messages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
-            dbConfig: analysis.dbConfig || undefined,
-            schemaContext: {
-              dataset: currentDatasetKey,
-              tablesCount: tables.length,
-              tables: tables.slice(0, 15).map((t) => ({
-                name: t.name,
-                records: t.records,
-                columns: t.columns
-              })),
-              glossaryMetrics: glossaryMetrics.map((m) => ({
-                metric_name: m.metric_name,
-                sql_expression: m.sql_expression,
-                owner_department: m.owner_department,
-                description: m.description,
-                verified_flag: m.verified_flag
-              })),
-              chunks: defaultCustomChunks.slice(0, 14)
-            }
-          },
-          { timeout: 60000 }
-        )
-      }
+      const response = await apiPost(
+        '/api/business/copilot-query',
+        {
+          query: userQuery.trim(),
+          chatHistory: messages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+          previousSql: lastSqlMsg?.sql || undefined,
+          previousColumns,
+          activeFilters: filters || undefined,
+          sourceId: activeSourceId || undefined,
+          sourceIds: selectedSourceIds,
+          connectionId: activeConnectionId || analysis.dbConfig?.connectionId || undefined,
+          dbConfig: analysis.dbConfig || undefined,
+          schemaContext: {
+            dataset: currentDatasetKey,
+            tablesCount: tables.length,
+            tables: tables.slice(0, 15).map((t) => ({
+              name: t.name,
+              records: t.records,
+              columns: t.columns
+            })),
+            glossaryMetrics: glossaryMetrics.map((m) => ({
+              metric_name: m.metric_name,
+              sql_expression: m.sql_expression,
+              owner_department: m.owner_department,
+              description: m.description,
+              verified_flag: m.verified_flag
+            })),
+            chunks: defaultCustomChunks.slice(0, 14)
+          }
+        },
+        { timeout: 60000 }
+      )
 
       const data = response?.data
       if (!data) throw new Error('Empty response from Business Copilot.')
+      if (response.status >= 400 && !data.answer) {
+        throw new Error(data.error || `Request failed with status ${response.status}`)
+      }
 
       const derivedVisualization = deriveChartFromResponse(data, userQuery.trim())
+      const isQueryErr = data.metadata?.executionStatus === 'error' || (data.success === false && !data.sql)
 
       setMessages((prev) => [
         ...prev,
@@ -424,6 +415,7 @@ export default function BusinessCopilot() {
           confidence: data.confidence ? Math.round(data.confidence <= 1 ? data.confidence * 100 : data.confidence) : 92,
           provider: data.provider || 'Business Copilot',
           error: data.error || null,
+          isError: isQueryErr,
           timestamp: new Date().toISOString()
         }
       ])
@@ -619,7 +611,10 @@ export default function BusinessCopilot() {
             {messages.map((msg, i) => {
               const pinStatus = pinStates[i]
               const showSql = Boolean(expandedSqlIdx[i])
-              const canPin = msg.role === 'assistant' && msg.visualization && msg.visualization.type !== 'none'
+              const showDataTable = Boolean(expandedTableIdx[i])
+              const hasViz = Boolean(msg.role === 'assistant' && msg.visualization && msg.visualization.type !== 'none')
+              const canPin = hasViz && ['bar', 'line', 'pie', 'donut', 'area'].includes(String(msg.visualization.type).toLowerCase())
+              const hasRowsTable = Boolean(msg.table?.rows?.length > 0 && msg.visualization?.type !== 'table')
 
               return (
                 <motion.div
@@ -651,8 +646,20 @@ export default function BusinessCopilot() {
                       {msg.role === 'assistant' && (msg.confidence || msg.metadata) && (
                         <div className="flex flex-wrap items-center gap-2 mb-3 pb-2 border-b border-white/5 text-[10px]">
                           {msg.confidence && (
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-                              {msg.confidence}% Grounded
+                            <span
+                              className={`px-2 py-0.5 rounded-full border font-semibold ${
+                                msg.isError || msg.metadata?.executionStatus === 'error'
+                                  ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                                  : msg.metadata?.usedHeuristic
+                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                  : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              }`}
+                            >
+                              {msg.isError || msg.metadata?.executionStatus === 'error'
+                                ? 'Query Error'
+                                : msg.metadata?.usedHeuristic
+                                ? `${msg.confidence}% Heuristic Fallback`
+                                : `${msg.confidence}% Grounded`}
                             </span>
                           )}
                           {msg.metadata?.dialect && (
@@ -671,14 +678,24 @@ export default function BusinessCopilot() {
                               RAG {msg.metadata.ragStats.retrievedCount}/{msg.metadata.ragStats.totalChunks} ({msg.metadata.ragStats.latencyMs}ms)
                             </span>
                           )}
-                          {msg.sql && (
-                            <button
-                              onClick={() => setExpandedSqlIdx((prev) => ({ ...prev, [i]: !prev[i] }))}
-                              className="ml-auto px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 flex items-center gap-1"
-                            >
-                              <Code2 className="w-3 h-3" /> {showSql ? 'Hide SQL' : 'Inspect SQL'}
-                            </button>
-                          )}
+                          <div className="ml-auto flex items-center gap-1.5">
+                            {hasRowsTable && (
+                              <button
+                                onClick={() => setExpandedTableIdx((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 flex items-center gap-1"
+                              >
+                                <TableIcon className="w-3 h-3" /> {showDataTable ? 'Hide Table' : 'View Table'}
+                              </button>
+                            )}
+                            {msg.sql && (
+                              <button
+                                onClick={() => setExpandedSqlIdx((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 flex items-center gap-1"
+                              >
+                                <Code2 className="w-3 h-3" /> {showSql ? 'Hide SQL' : 'Inspect SQL'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -696,115 +713,64 @@ export default function BusinessCopilot() {
                         </pre>
                       )}
 
+                      {showDataTable && msg.table?.rows?.length > 0 && (
+                        <div className="mt-3">
+                          <BusinessChartRenderer
+                            chart={{
+                              type: 'table',
+                              columns: msg.table.columns || Object.keys(msg.table.rows[0] || {}),
+                              data: msg.table.rows
+                            }}
+                            height={240}
+                          />
+                        </div>
+                      )}
+
                       {/* Inline Structured Visualization */}
-                      {canPin && (
+                      {hasViz && (
                         <div className="mt-4 p-4 rounded-xl bg-dark-950/50 border border-white/10 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                               <h3 className="text-sm font-bold text-white">{msg.visualization.title}</h3>
                               <p className="text-[11px] text-gray-400 uppercase tracking-wide">
-                                {msg.visualization.type} visualization • {msg.visualization.data?.length || 0} points
+                                {msg.visualization.type} visualization • {msg.visualization.data?.length || 0} {msg.visualization.type === 'table' ? 'rows' : 'points'}
                               </p>
                             </div>
 
-                            <button
-                              onClick={() => handlePinToDashboard(i, msg)}
-                              disabled={pinStatus === 'pinning' || pinStatus === 'pinned'}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
-                                pinStatus === 'pinned'
-                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-default'
-                                  : pinStatus === 'error'
-                                  ? 'bg-red-500/20 text-red-300 border border-red-500/40'
-                                  : 'bg-primary hover:bg-red-700 text-white'
-                              }`}
-                            >
-                              {pinStatus === 'pinning' ? (
-                                <>
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Pinning...
-                                </>
-                              ) : pinStatus === 'pinned' ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5" /> Pinned to Business Intelligence
-                                </>
-                              ) : pinStatus === 'error' ? (
-                                <>
-                                  <AlertCircle className="w-3.5 h-3.5" /> Retry Pin
-                                </>
-                              ) : (
-                                <>
-                                  <Pin className="w-3.5 h-3.5" /> Pin Chart to Business Intelligence
-                                </>
-                              )}
-                            </button>
+                            {canPin && (
+                              <button
+                                onClick={() => handlePinToDashboard(i, msg)}
+                                disabled={pinStatus === 'pinning' || pinStatus === 'pinned'}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                  pinStatus === 'pinned'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-default'
+                                    : pinStatus === 'error'
+                                    ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                                    : 'bg-primary hover:bg-red-700 text-white'
+                                }`}
+                              >
+                                {pinStatus === 'pinning' ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Pinning...
+                                  </>
+                                ) : pinStatus === 'pinned' ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5" /> Pinned to Business Intelligence
+                                  </>
+                                ) : pinStatus === 'error' ? (
+                                  <>
+                                    <AlertCircle className="w-3.5 h-3.5" /> Retry Pin
+                                  </>
+                                ) : (
+                                  <>
+                                    <Pin className="w-3.5 h-3.5" /> Pin Chart to Business Intelligence
+                                  </>
+                                )}
+                              </button>
+                            )}
                           </div>
 
-                          {(msg.visualization.type === 'bar' || msg.visualization.type === 'line') &&
-                          Array.isArray(msg.visualization.data) &&
-                          msg.visualization.data.length > 0 ? (
-                            <div className="h-[260px] w-full pt-1">
-                              <ResponsiveContainer width="100%" height="100%">
-                                {msg.visualization.type === 'line' ? (
-                                  <LineChart data={msg.visualization.data} margin={{ top: 8, right: 16, left: 4, bottom: 8 }}>
-                                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
-                                    <XAxis
-                                      dataKey={msg.visualization.xKey}
-                                      tick={{ fontSize: 11, fill: '#94a3b8' }}
-                                      axisLine={{ stroke: 'rgba(148,163,184,0.25)' }}
-                                    />
-                                    <YAxis
-                                      tick={{ fontSize: 11, fill: '#94a3b8' }}
-                                      tickFormatter={(v) => formatChartValue(v, msg.visualization.valueFormat)}
-                                      axisLine={{ stroke: 'rgba(148,163,184,0.25)' }}
-                                    />
-                                    <Tooltip
-                                      contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: 8, fontSize: 12 }}
-                                      formatter={(v, name) => [formatChartValue(v, msg.visualization.valueFormat), name]}
-                                    />
-                                    {(msg.visualization.series || [{ dataKey: msg.visualization.yKey || 'value', label: 'Value' }]).map((s, idx) => (
-                                      <Line
-                                        key={s.dataKey}
-                                        type="monotone"
-                                        dataKey={s.dataKey}
-                                        name={s.label || s.dataKey}
-                                        stroke={idx === 0 ? '#E50914' : '#38bdf8'}
-                                        strokeWidth={2.5}
-                                        dot={{ r: 3.5 }}
-                                      />
-                                    ))}
-                                  </LineChart>
-                                ) : (
-                                  <BarChart data={msg.visualization.data} margin={{ top: 8, right: 16, left: 4, bottom: 8 }}>
-                                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
-                                    <XAxis
-                                      dataKey={msg.visualization.xKey}
-                                      tick={{ fontSize: 11, fill: '#94a3b8' }}
-                                      axisLine={{ stroke: 'rgba(148,163,184,0.25)' }}
-                                    />
-                                    <YAxis
-                                      tick={{ fontSize: 11, fill: '#94a3b8' }}
-                                      tickFormatter={(v) => formatChartValue(v, msg.visualization.valueFormat)}
-                                      axisLine={{ stroke: 'rgba(148,163,184,0.25)' }}
-                                    />
-                                    <Tooltip
-                                      contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: 8, fontSize: 12 }}
-                                      formatter={(v, name) => [formatChartValue(v, msg.visualization.valueFormat), name]}
-                                    />
-                                    {(msg.visualization.series || [{ dataKey: msg.visualization.yKey || 'value', label: 'Value' }]).map((s, idx) => (
-                                      <Bar
-                                        key={s.dataKey}
-                                        dataKey={s.dataKey}
-                                        name={s.label || s.dataKey}
-                                        fill={idx === 0 ? '#E50914' : '#38bdf8'}
-                                        radius={[5, 5, 0, 0]}
-                                      />
-                                    ))}
-                                  </BarChart>
-                                )}
-                              </ResponsiveContainer>
-                            </div>
-                          ) : (
-                            <BusinessChartRenderer chart={msg.visualization} height={260} />
-                          )}
+                          <BusinessChartRenderer chart={msg.visualization} height={270} />
                         </div>
                       )}
 
