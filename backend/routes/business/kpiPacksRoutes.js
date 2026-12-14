@@ -73,6 +73,81 @@ const KPI_PACK_DEFINITIONS = [
       { key: 'visit_status', label: 'Visit Type / Status', patterns: ['status', 'visit_type', 'appointment_type', 'outcome'] },
       { key: 'date', label: 'Appointment Date', patterns: ['visit_date', 'appointment_date', 'date', 'created_at', 'month'] }
     ]
+  },
+  {
+    id: 'general_pnl',
+    name: 'General Business P&L',
+    tagline: 'Revenue, expenses, profit & margin health',
+    description: 'Universal owner scorecard tracking revenue, direct costs/expenses, net profit, and margin by category.',
+    badge: 'All Businesses',
+    roles: [
+      { key: 'revenue', label: 'Revenue / Income', patterns: ['revenue', 'sales', 'income', 'total_amount', 'amount', 'gross_sales'] },
+      { key: 'cost', label: 'Expenses / Cost', patterns: ['cost', 'cogs', 'expense', 'expenses', 'opex', 'spend', 'total_cost'] },
+      { key: 'profit', label: 'Profit (Optional)', patterns: ['profit', 'net_profit', 'gross_profit', 'margin', 'net_income'] },
+      { key: 'category', label: 'Category / Line', patterns: ['category', 'department', 'expense_category', 'product', 'segment', 'type'] },
+      { key: 'channel', label: 'Channel / Location', patterns: ['channel', 'region', 'store', 'branch', 'location'] },
+      { key: 'date', label: 'Transaction Date', patterns: ['date', 'order_date', 'transaction_date', 'expense_date', 'month', 'created_at'] }
+    ]
+  },
+  {
+    id: 'restaurant',
+    name: 'Restaurant & F&B',
+    tagline: 'Covers, avg check, food cost % & menu mix',
+    description: 'Monitor dine-in/delivery revenue, average check size, food cost margin, and top menu categories.',
+    badge: 'Food & Beverage',
+    roles: [
+      { key: 'sales', label: 'Bill / Sales Total', patterns: ['sales', 'revenue', 'total_amount', 'bill_amount', 'check_total', 'amount'] },
+      { key: 'food_cost', label: 'Food / Recipe Cost', patterns: ['food_cost', 'cost', 'cogs', 'ingredient_cost', 'waste_cost'] },
+      { key: 'covers', label: 'Covers / Guests / Qty', patterns: ['covers', 'guests', 'quantity', 'qty', 'items', 'party_size'] },
+      { key: 'menu_cat', label: 'Menu Item / Category', patterns: ['category', 'menu_item', 'item', 'dish', 'product'] },
+      { key: 'channel', label: 'Channel / Table / Outlet', patterns: ['channel', 'order_type', 'outlet', 'branch', 'store', 'table_no'] },
+      { key: 'date', label: 'Order Date', patterns: ['order_date', 'date', 'created_at', 'timestamp'] }
+    ]
+  },
+  {
+    id: 'manufacturing',
+    name: 'Manufacturing',
+    tagline: 'Output, unit cost, scrap/defect % & downtime',
+    description: 'Track production volume, unit manufacturing cost, defect/scrap rates, and plant/line efficiency.',
+    badge: 'Production',
+    roles: [
+      { key: 'output_val', label: 'Production Value / Revenue', patterns: ['revenue', 'output_value', 'batch_value', 'sales', 'amount'] },
+      { key: 'units', label: 'Units Produced', patterns: ['units_produced', 'produced_qty', 'quantity', 'qty', 'units', 'output'] },
+      { key: 'cost', label: 'Production / Material Cost', patterns: ['total_cost', 'material_cost', 'unit_cost', 'cost', 'cogs'] },
+      { key: 'defects', label: 'Defects / Scrap Qty', patterns: ['defect_count', 'defects', 'scrap_qty', 'rejected_qty', 'waste_qty'] },
+      { key: 'line', label: 'Plant / Line / Product', patterns: ['line', 'plant', 'machine', 'product', 'sku', 'category', 'shift'] },
+      { key: 'date', label: 'Batch Date', patterns: ['batch_date', 'production_date', 'date', 'created_at'] }
+    ]
+  },
+  {
+    id: 'service_agency',
+    name: 'Service Agency',
+    tagline: 'Billable revenue, project margin & team output',
+    description: 'Measure client billings, delivery cost, gross project margin, billable hours, and top accounts.',
+    badge: 'Services & B2B',
+    roles: [
+      { key: 'revenue', label: 'Client Billing / Revenue', patterns: ['revenue', 'billing', 'invoice_amount', 'fee', 'amount', 'budget'] },
+      { key: 'cost', label: 'Delivery / Labor Cost', patterns: ['cost', 'labor_cost', 'expense', 'payroll', 'delivery_cost'] },
+      { key: 'hours', label: 'Billable Hours', patterns: ['billable_hours', 'hours', 'logged_hours', 'quantity', 'units'] },
+      { key: 'client', label: 'Client / Account', patterns: ['client', 'client_name', 'customer', 'account', 'customer_id'] },
+      { key: 'service', label: 'Service / Department', patterns: ['service', 'service_type', 'department', 'category', 'project'] },
+      { key: 'date', label: 'Billing Date', patterns: ['billing_date', 'invoice_date', 'date', 'created_at'] }
+    ]
+  },
+  {
+    id: 'wholesale',
+    name: 'Wholesale & B2B',
+    tagline: 'Invoice volume, margin %, accounts & fill rate',
+    description: 'Track B2B order revenue, average invoice size, wholesale margin, top buyer accounts, and regions.',
+    badge: 'Distribution',
+    roles: [
+      { key: 'revenue', label: 'Invoice / Order Total', patterns: ['revenue', 'invoice_total', 'total_amount', 'sales', 'amount'] },
+      { key: 'cost', label: 'COGS / Cost', patterns: ['cogs', 'cost', 'unit_cost', 'wholesale_cost'] },
+      { key: 'units', label: 'Case / Unit Volume', patterns: ['quantity', 'units', 'cases', 'qty', 'volume'] },
+      { key: 'account', label: 'Buyer / Retailer Account', patterns: ['account', 'customer', 'buyer', 'client', 'customer_id'] },
+      { key: 'category', label: 'SKU / Product Line', patterns: ['category', 'product', 'sku', 'brand', 'region'] },
+      { key: 'date', label: 'Invoice Date', patterns: ['invoice_date', 'order_date', 'date', 'created_at'] }
+    ]
   }
 ]
 
@@ -408,7 +483,7 @@ function computePackOutputs(pack, rows, mappings, fallbackCols = []) {
         data: groupRows(rows, planCol, seatsCol, 'sum', false, 10)
       })
     }
-  } else {
+  } else if (pack.id === 'clinic') {
     // Clinic
     const billCol = mappings.billing
     const patCol = mappings.patient
@@ -474,6 +549,289 @@ function computePackOutputs(pack, rows, mappings, fallbackCols = []) {
         series: [{ dataKey: 'records', label: 'Visits' }],
         valueFormat: 'number',
         data: groupRows(rows, grpCol, 'records', 'count', false, 6)
+      })
+    }
+  } else if (pack.id === 'general_pnl') {
+    const revCol = mappings.revenue
+    const costCol = mappings.cost
+    const profCol = mappings.profit
+    const catCol = mappings.category || firstFallbackDim
+    const chCol = mappings.channel
+    const dateCol = mappings.date
+
+    const { total: totalRev } = sumColumn(rows, revCol)
+    const { total: totalCost } = sumColumn(rows, costCol)
+    const { total: rawProf } = sumColumn(rows, profCol)
+    const netProfit = profCol ? rawProf : costCol ? totalRev - totalCost : totalRev
+    const marginPct = totalRev > 0 ? (netProfit / totalRev) * 100 : 0
+
+    kpis.push(
+      { id: 'pnl_rev', label: 'Gross Revenue', value: Number(totalRev.toFixed(2)), format: 'currency' },
+      { id: 'pnl_cost', label: costCol ? 'Total Costs / Expenses' : 'Records Analyzed', value: costCol ? Number(totalCost.toFixed(2)) : totalRows, format: costCol ? 'currency' : 'number' },
+      { id: 'pnl_prof', label: 'Net Profit', value: Number(netProfit.toFixed(2)), format: 'currency' },
+      { id: 'pnl_margin', label: 'Profit Margin %', value: Number(marginPct.toFixed(1)), format: 'percent' }
+    )
+
+    if (dateCol) {
+      const yKey = revCol || 'records'
+      charts.push({
+        id: 'pack_pnl_trend',
+        title: 'Revenue Over Time',
+        type: 'line',
+        xKey: dateCol,
+        series: [{ dataKey: yKey, label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, dateCol, yKey, revCol ? 'sum' : 'count', true, 18)
+      })
+    }
+    if (catCol) {
+      const yKey = revCol || costCol || 'records'
+      charts.push({
+        id: 'pack_pnl_cat',
+        title: `${yKey} by ${catCol}`,
+        type: 'bar',
+        xKey: catCol,
+        series: [{ dataKey: yKey, label: yKey }],
+        valueFormat: revCol || costCol ? 'currency' : 'number',
+        data: groupRows(rows, catCol, yKey, revCol || costCol ? 'sum' : 'count', false, 10)
+      })
+    }
+    if (chCol) {
+      const yKey = revCol || 'records'
+      charts.push({
+        id: 'pack_pnl_ch',
+        title: `Share by ${chCol}`,
+        type: 'pie',
+        xKey: chCol,
+        series: [{ dataKey: yKey, label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, chCol, yKey, revCol ? 'sum' : 'count', false, 6)
+      })
+    }
+  } else if (pack.id === 'restaurant') {
+    const salesCol = mappings.sales
+    const costCol = mappings.food_cost
+    const covCol = mappings.covers
+    const menuCol = mappings.menu_cat || firstFallbackDim
+    const chCol = mappings.channel
+    const dateCol = mappings.date
+
+    const { total: totalSales } = sumColumn(rows, salesCol)
+    const { total: totalFoodCost } = sumColumn(rows, costCol)
+    const { total: totalCovers } = sumColumn(rows, covCol)
+    const avgCheck = totalRows > 0 ? totalSales / totalRows : 0
+    const foodCostPct = costCol && totalSales > 0 ? (totalFoodCost / totalSales) * 100 : null
+
+    kpis.push(
+      { id: 'rest_sales', label: 'Total F&B Sales', value: Number(totalSales.toFixed(2)), format: 'currency' },
+      { id: 'rest_avg', label: 'Average Check', value: Number(avgCheck.toFixed(2)), format: 'currency' },
+      { id: 'rest_cov', label: covCol ? 'Total Covers / Items' : 'Total Orders', value: covCol ? Math.round(totalCovers) : totalRows, format: 'number' },
+      foodCostPct !== null
+        ? { id: 'rest_fc', label: 'Food Cost %', value: Number(foodCostPct.toFixed(1)), format: 'percent' }
+        : { id: 'rest_ch', label: 'Channels / Outlets', value: chCol ? countDistinct(rows, chCol) : totalRows, format: 'number' }
+    )
+    if (dateCol) {
+      charts.push({
+        id: 'pack_rest_trend',
+        title: 'Restaurant Sales Trend',
+        type: 'area',
+        xKey: dateCol,
+        series: [{ dataKey: salesCol || 'records', label: 'Sales' }],
+        valueFormat: salesCol ? 'currency' : 'number',
+        data: groupRows(rows, dateCol, salesCol || 'records', salesCol ? 'sum' : 'count', true, 18)
+      })
+    }
+    if (menuCol) {
+      charts.push({
+        id: 'pack_rest_menu',
+        title: `Sales by ${menuCol}`,
+        type: 'bar',
+        xKey: menuCol,
+        series: [{ dataKey: salesCol || 'records', label: 'Sales' }],
+        valueFormat: salesCol ? 'currency' : 'number',
+        data: groupRows(rows, menuCol, salesCol || 'records', salesCol ? 'sum' : 'count', false, 10)
+      })
+    }
+    if (chCol) {
+      charts.push({
+        id: 'pack_rest_ch',
+        title: `Mix by ${chCol}`,
+        type: 'pie',
+        xKey: chCol,
+        series: [{ dataKey: salesCol || 'records', label: 'Sales' }],
+        valueFormat: salesCol ? 'currency' : 'number',
+        data: groupRows(rows, chCol, salesCol || 'records', salesCol ? 'sum' : 'count', false, 6)
+      })
+    }
+  } else if (pack.id === 'manufacturing') {
+    const valCol = mappings.output_val
+    const unitCol = mappings.units
+    const costCol = mappings.cost
+    const defCol = mappings.defects
+    const lineCol = mappings.line || firstFallbackDim
+    const dateCol = mappings.date
+
+    const { total: totalVal } = sumColumn(rows, valCol)
+    const { total: totalUnits } = sumColumn(rows, unitCol)
+    const { total: totalCost } = sumColumn(rows, costCol)
+    const { total: totalDefects } = sumColumn(rows, defCol)
+    const defectRate = totalUnits > 0 && defCol ? (totalDefects / totalUnits) * 100 : null
+    const unitCost = totalUnits > 0 && costCol ? totalCost / totalUnits : 0
+
+    kpis.push(
+      { id: 'mfg_units', label: unitCol ? 'Total Units Produced' : 'Production Batches', value: unitCol ? Math.round(totalUnits) : totalRows, format: 'number' },
+      { id: 'mfg_cost', label: costCol ? 'Total Manufacturing Cost' : 'Output Value', value: Number((costCol ? totalCost : totalVal).toFixed(2)), format: 'currency' },
+      { id: 'mfg_ucost', label: 'Avg Cost per Unit', value: Number(unitCost.toFixed(2)), format: 'currency' },
+      defectRate !== null
+        ? { id: 'mfg_def', label: 'Defect / Scrap Rate', value: Number(defectRate.toFixed(2)), format: 'percent' }
+        : { id: 'mfg_val', label: 'Gross Output Value', value: Number(totalVal.toFixed(2)), format: 'currency' }
+    )
+    if (dateCol) {
+      const yKey = unitCol || valCol || 'records'
+      charts.push({
+        id: 'pack_mfg_trend',
+        title: 'Production Volume Trend',
+        type: 'line',
+        xKey: dateCol,
+        series: [{ dataKey: yKey, label: yKey }],
+        valueFormat: yKey === valCol ? 'currency' : 'number',
+        data: groupRows(rows, dateCol, yKey, 'sum', true, 18)
+      })
+    }
+    if (lineCol) {
+      const yKey = unitCol || costCol || 'records'
+      charts.push({
+        id: 'pack_mfg_line',
+        title: `Output by ${lineCol}`,
+        type: 'bar',
+        xKey: lineCol,
+        series: [{ dataKey: yKey, label: yKey }],
+        valueFormat: yKey === costCol ? 'currency' : 'number',
+        data: groupRows(rows, lineCol, yKey, 'sum', false, 10)
+      })
+    }
+    if (lineCol && defCol) {
+      charts.push({
+        id: 'pack_mfg_def',
+        title: `Defects / Scrap by ${lineCol}`,
+        type: 'bar',
+        xKey: lineCol,
+        series: [{ dataKey: defCol, label: 'Defects' }],
+        valueFormat: 'number',
+        data: groupRows(rows, lineCol, defCol, 'sum', false, 10)
+      })
+    }
+  } else if (pack.id === 'service_agency') {
+    const revCol = mappings.revenue
+    const costCol = mappings.cost
+    const hrsCol = mappings.hours
+    const cliCol = mappings.client
+    const svcCol = mappings.service || firstFallbackDim
+    const dateCol = mappings.date
+
+    const { total: totalRev } = sumColumn(rows, revCol)
+    const { total: totalCost } = sumColumn(rows, costCol)
+    const { total: totalHrs } = sumColumn(rows, hrsCol)
+    const marginPct = costCol && totalRev > 0 ? ((totalRev - totalCost) / totalRev) * 100 : null
+    const ratePerHr = hrsCol && totalHrs > 0 ? totalRev / totalHrs : null
+
+    kpis.push(
+      { id: 'ag_rev', label: 'Client Revenue', value: Number(totalRev.toFixed(2)), format: 'currency' },
+      { id: 'ag_cli', label: cliCol ? 'Active Clients' : 'Engagements', value: cliCol ? countDistinct(rows, cliCol) : totalRows, format: 'number' },
+      marginPct !== null
+        ? { id: 'ag_margin', label: 'Delivery Margin %', value: Number(marginPct.toFixed(1)), format: 'percent' }
+        : { id: 'ag_avg', label: 'Avg Engagement Value', value: Number((totalRev / Math.max(1, totalRows)).toFixed(2)), format: 'currency' },
+      ratePerHr !== null
+        ? { id: 'ag_rate', label: 'Effective Rate / Hour', value: Number(ratePerHr.toFixed(2)), format: 'currency' }
+        : { id: 'ag_hrs', label: 'Billable Hours', value: Math.round(totalHrs), format: 'number' }
+    )
+    if (dateCol) {
+      charts.push({
+        id: 'pack_ag_trend',
+        title: 'Agency Billing Trend',
+        type: 'line',
+        xKey: dateCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, dateCol, revCol || 'records', revCol ? 'sum' : 'count', true, 18)
+      })
+    }
+    if (cliCol) {
+      charts.push({
+        id: 'pack_ag_cli',
+        title: `Top ${cliCol} by Revenue`,
+        type: 'bar',
+        xKey: cliCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, cliCol, revCol || 'records', revCol ? 'sum' : 'count', false, 10)
+      })
+    }
+    if (svcCol) {
+      charts.push({
+        id: 'pack_ag_svc',
+        title: `Revenue Mix by ${svcCol}`,
+        type: 'pie',
+        xKey: svcCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, svcCol, revCol || 'records', revCol ? 'sum' : 'count', false, 6)
+      })
+    }
+  } else {
+    // Wholesale & B2B
+    const revCol = mappings.revenue
+    const costCol = mappings.cost
+    const unitCol = mappings.units
+    const acctCol = mappings.account
+    const catCol = mappings.category || firstFallbackDim
+    const dateCol = mappings.date
+
+    const { total: totalRev } = sumColumn(rows, revCol)
+    const { total: totalCost } = sumColumn(rows, costCol)
+    const { total: totalUnits } = sumColumn(rows, unitCol)
+    const avgInv = totalRows > 0 ? totalRev / totalRows : 0
+    const marginPct = costCol && totalRev > 0 ? ((totalRev - totalCost) / totalRev) * 100 : null
+
+    kpis.push(
+      { id: 'wh_rev', label: 'Wholesale Revenue', value: Number(totalRev.toFixed(2)), format: 'currency' },
+      { id: 'wh_inv', label: 'Avg Invoice Value', value: Number(avgInv.toFixed(2)), format: 'currency' },
+      { id: 'wh_acct', label: acctCol ? 'B2B Accounts' : 'Total Units', value: acctCol ? countDistinct(rows, acctCol) : Math.round(totalUnits || totalRows), format: 'number' },
+      marginPct !== null
+        ? { id: 'wh_margin', label: 'Wholesale Margin %', value: Number(marginPct.toFixed(1)), format: 'percent' }
+        : { id: 'wh_units', label: 'Total Units Shipped', value: Math.round(totalUnits || totalRows), format: 'number' }
+    )
+    if (dateCol) {
+      charts.push({
+        id: 'pack_wh_trend',
+        title: 'Wholesale Volume Trend',
+        type: 'line',
+        xKey: dateCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, dateCol, revCol || 'records', revCol ? 'sum' : 'count', true, 18)
+      })
+    }
+    if (acctCol) {
+      charts.push({
+        id: 'pack_wh_acct',
+        title: `Top ${acctCol} Accounts`,
+        type: 'bar',
+        xKey: acctCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, acctCol, revCol || 'records', revCol ? 'sum' : 'count', false, 10)
+      })
+    }
+    if (catCol) {
+      charts.push({
+        id: 'pack_wh_cat',
+        title: `Revenue by ${catCol}`,
+        type: 'bar',
+        xKey: catCol,
+        series: [{ dataKey: revCol || 'records', label: 'Revenue' }],
+        valueFormat: revCol ? 'currency' : 'number',
+        data: groupRows(rows, catCol, revCol || 'records', revCol ? 'sum' : 'count', false, 10)
       })
     }
   }

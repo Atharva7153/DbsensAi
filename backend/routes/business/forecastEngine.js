@@ -84,6 +84,26 @@ function fitMovingAvgTrend(ys, window = 3) {
   }
 }
 
+function fitSeasonalAdditive(ys, seasonLen = 12) {
+  const n = ys.length
+  if (n < seasonLen) return fitHoltLinear(ys)
+  const trendModel = fitLinearOls(ys)
+  const seasonals = new Array(seasonLen).fill(0)
+  const counts = new Array(seasonLen).fill(0)
+  for (let i = 0; i < n; i++) {
+    const idx = i % seasonLen
+    seasonals[idx] += ys[i] - trendModel.fitted[i]
+    counts[idx] += 1
+  }
+  for (let i = 0; i < seasonLen; i++) {
+    seasonals[i] = counts[i] > 0 ? seasonals[i] / counts[i] : 0
+  }
+  return {
+    fitted: ys.map((_, i) => trendModel.fitted[i] + seasonals[i % seasonLen]),
+    predict: (stepAhead) => trendModel.predict(stepAhead) + seasonals[(n - 1 + stepAhead) % seasonLen]
+  }
+}
+
 function computeErrors(actual, predicted) {
   const n = Math.min(actual.length, predicted.length)
   if (n === 0) return { mae: null, rmse: null, mape: null }
@@ -155,7 +175,8 @@ export async function computeTimeSeriesForecast({
   const models = {
     holt_linear: { label: 'Holt Exponential Smoothing', fn: fitHoltLinear },
     linear_ols: { label: 'Linear Trend Regression', fn: fitLinearOls },
-    moving_avg_trend: { label: 'Dampened Moving-Average Trend', fn: fitMovingAvgTrend }
+    moving_avg_trend: { label: 'Dampened Moving-Average Trend', fn: fitMovingAvgTrend },
+    ...(ys.length >= 12 ? { seasonal_additive: { label: 'Seasonal Trend Decomposition', fn: fitSeasonalAdditive } } : {})
   }
 
   // Evaluate out-of-sample holdout backtest if n >= 5 periods

@@ -28,6 +28,7 @@ import {
   Send
 } from 'lucide-react'
 import { apiGet, apiPost, buildApiUrl, buildApiHeaders } from '../../../shared/lib/apiClient'
+import { businessPatch } from '../utils/businessApi'
 import { loadAnalysis, saveAnalysis } from '../../../shared/lib/analysisState'
 import { useBusinessFilters } from '../context/BusinessFilterContext'
 import BusinessChartRenderer, { formatChartValue } from '../components/BusinessChartRenderer'
@@ -221,6 +222,53 @@ export default function BusinessIntel() {
   const [briefingSaving, setBriefingSaving] = useState(false)
   const [briefingPreview, setBriefingPreview] = useState(null)
 
+  // Anomaly Alerts & Root-Cause Attribution Drawer state
+  const [anomalies, setAnomalies] = useState([])
+  const [rcaOpen, setRcaOpen] = useState(false)
+  const [rcaLoading, setRcaLoading] = useState(false)
+  const [rcaResult, setRcaResult] = useState(null)
+
+  const loadAnomalies = useCallback(async () => {
+    try {
+      const res = await apiPost('/api/business/anomalies/scan', {
+        sourceId: activeSourceId || undefined,
+        sourceIds: selectedSourceIds,
+        connectionId: activeConnectionId || analysis.dbConfig?.connectionId || undefined,
+        dbConfig: analysis.dbConfig || undefined
+      })
+      setAnomalies(res.data?.alerts || [])
+    } catch {
+      setAnomalies([])
+    }
+  }, [activeSourceId, selectedSourceIds, activeConnectionId, analysis.dbConfig])
+
+  const handleDismissAnomaly = async (id) => {
+    setAnomalies((prev) => prev.filter((a) => a.id !== id))
+    if (id) {
+      businessPatch(`/api/business/anomalies/${id}`, { status: 'dismissed' }).catch(() => {})
+    }
+  }
+
+  const handleExplainChange = async (metricHint = 'revenue') => {
+    setRcaOpen(true)
+    setRcaLoading(true)
+    try {
+      const res = await apiPost('/api/business/analytics/root-cause', {
+        sourceId: activeSourceId || undefined,
+        sourceIds: selectedSourceIds,
+        connectionId: activeConnectionId || analysis.dbConfig?.connectionId || undefined,
+        dbConfig: analysis.dbConfig || undefined,
+        tableName: filters.tableName || dashboard?.activeTable || undefined,
+        metric: /profit|margin/i.test(metricHint) ? 'profit' : /cost|expense/i.test(metricHint) ? 'expenses' : 'revenue'
+      })
+      setRcaResult(res.data)
+    } catch (err) {
+      setRcaResult({ supported: false, reason: err.response?.data?.error || err.message })
+    } finally {
+      setRcaLoading(false)
+    }
+  }
+
   const registerChartRef = useCallback((id, title) => (el) => {
     if (el) {
       chartNodeRefs.current[id] = { element: el, title }
@@ -263,6 +311,10 @@ export default function BusinessIntel() {
   useEffect(() => {
     fetchDashboard()
   }, [fetchDashboard])
+
+  useEffect(() => {
+    loadAnomalies()
+  }, [loadAnomalies])
 
   useEffect(() => {
     setAppliedPackResult(null)
@@ -1139,6 +1191,90 @@ export default function BusinessIntel() {
         />
       )}
 
+      {/* Proactive Anomaly Alerts Banner */}
+      {anomalies.length > 0 && (
+        <div className="card p-4 border border-amber-500/30 bg-amber-500/10 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4" /> Proactive Business Anomaly Alerts ({anomalies.length})
+            </span>
+            <Link to="/financial-health" className="text-[11px] font-semibold text-primary hover:underline">
+              Inspect Financial Health &rarr;
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {anomalies.slice(0, 4).map((a, idx) => (
+              <div key={a.id || idx} className="p-2.5 rounded-lg bg-dark-950/60 border border-white/10 flex items-start justify-between gap-2 text-xs">
+                <div>
+                  <div className="font-bold text-white">{a.title}</div>
+                  <div className="text-[11px] text-gray-300 mt-0.5">{a.description}</div>
+                </div>
+                {a.id && (
+                  <button
+                    type="button"
+                    onClick={() => handleDismissAnomaly(a.id)}
+                    className="text-gray-500 hover:text-white shrink-0"
+                    title="Dismiss alert"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Root-Cause Attribution Drawer */}
+      {rcaOpen && (
+        <div className="card p-5 border border-primary/30 bg-dark-900/85 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-white">Root-Cause Attribution (Period Bridge &amp; Drivers)</h2>
+              <p className="text-xs text-gray-400">
+                Explaining what drove the change between recent periods across segments and price/volume.
+              </p>
+            </div>
+            <button onClick={() => setRcaOpen(false)} className="text-gray-400 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {rcaLoading ? (
+            <div className="text-xs text-gray-300 flex items-center gap-2 py-4">
+              <Loader2 className="w-4 h-4 animate-spin text-primary" /> Analyzing period drivers...
+            </div>
+          ) : !rcaResult?.supported ? (
+            <p className="text-xs text-amber-400">{rcaResult?.reason || 'Root-cause comparison not available for this table.'}</p>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="p-3 rounded-lg bg-dark-950/60 border border-white/10 text-gray-200">
+                {rcaResult.explanation}
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <div className="font-bold text-red-400 mb-1.5">Top Negative Drivers</div>
+                  {(rcaResult.topNegativeDrivers || []).map((d, i) => (
+                    <div key={i} className="flex justify-between py-1 border-b border-white/5">
+                      <span className="text-gray-300">{d.dimension}: <strong className="text-white">{d.segment}</strong></span>
+                      <span className="font-mono text-red-400">{formatChartValue(d.delta, 'currency')}</span>
+                    </div>
+                  ))}
+                </div>
+                <div>
+                  <div className="font-bold text-emerald-400 mb-1.5">Top Positive Offsets</div>
+                  {(rcaResult.topPositiveDrivers || []).map((d, i) => (
+                    <div key={i} className="flex justify-between py-1 border-b border-white/5">
+                      <span className="text-gray-300">{d.dimension}: <strong className="text-white">{d.segment}</strong></span>
+                      <span className="font-mono text-emerald-400">+{formatChartValue(d.delta, 'currency')}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* KPI Cards Grid with MoM / YoY Badges */}
       {loading && kpis.length === 0 ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1169,6 +1305,14 @@ export default function BusinessIntel() {
                     )}
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => handleExplainChange(kpi.label)}
+                  className="text-left text-[11px] font-semibold text-primary hover:underline pt-1"
+                >
+                  Explain change / root cause &rarr;
+                </button>
               </div>
             ))}
           </div>

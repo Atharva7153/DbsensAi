@@ -4,6 +4,11 @@ import {
   Store,
   Repeat,
   Stethoscope,
+  PieChart,
+  Utensils,
+  Factory,
+  Briefcase,
+  Truck,
   SlidersHorizontal,
   Check,
   Loader2,
@@ -18,7 +23,12 @@ const PACK_ICONS = {
   ecommerce: ShoppingBag,
   retail_pos: Store,
   saas: Repeat,
-  clinic: Stethoscope
+  clinic: Stethoscope,
+  general_pnl: PieChart,
+  restaurant: Utensils,
+  manufacturing: Factory,
+  service_agency: Briefcase,
+  wholesale: Truck
 }
 
 const FALLBACK_PACKS = [
