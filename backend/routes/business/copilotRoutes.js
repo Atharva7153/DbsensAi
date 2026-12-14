@@ -406,6 +406,15 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
       ? inferSeriesValueFormat(workingYKeys[0])
       : inferSeriesValueFormat(yKeys[0])
 
+  const allColNames = [...columns, ...workingYKeys].join(' ')
+  const currencySymbol = /(_inr|\binr\b|rupee|₹)/i.test(allColNames)
+    ? '₹'
+    : /(_eur|\beur\b|€)/i.test(allColNames)
+      ? '€'
+      : /(_gbp|\bgbp\b|£)/i.test(allColNames)
+        ? '£'
+        : '$'
+
   const visualization = {
     type: chartType,
     title: aiPlan?.chartTitle || defaultTitle || `${yKeys.join(', ')} by ${xKey}`,
@@ -419,7 +428,8 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
       }
     }),
     data: normalizedData,
-    valueFormat: primaryFormat
+    valueFormat: primaryFormat,
+    currencySymbol
   }
 
   return { visualization, table: tablePayload }
@@ -1030,15 +1040,19 @@ Rules:
 
     // Focused raw-SQL recovery (mirrors DBSense AI /api/rag-query) if JSON parsing failed
     if (llmReachable && (!aiPlan || (aiPlan.needsSql !== false && !aiPlan.sql))) {
-      try {
-        const rawSqlPrompt = `You are a ${dialect} database expert. Given the schema and context below:
+      if (isAdvisoryOrWhatIf) {
+        // Advisory / What-If questions do not require mandatory SQL when planner opted out or failed JSON
+        aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
+      } else {
+        try {
+          const rawSqlPrompt = `You are a ${dialect} database expert. Given the schema and context below:
 ${schemaPrompt}
 ${followUpContext}${filterContext}
 
 Write a valid read-only ${dialect === 'MongoDB' ? 'SQL SELECT' : dialect} query to answer the user's question.
 Rules:
 - Return ONLY the raw SQL query string (SELECT or WITH ... SELECT).
-- If the input is a greeting or a conceptual/schema question that does NOT require querying the database, return EXACTLY "NO_SQL".
+- If the input is a greeting or a conceptual/schema/what-if question that does NOT require querying the database, return EXACTLY "NO_SQL".
 - Do NOT wrap in markdown code blocks or add explanations.
 - Use ONLY exact table and column names from LIVE DATABASE TABLES.
 
@@ -1046,21 +1060,22 @@ Recent Chat History:
 ${historySnippet || 'None'}
 
 User Question: ${query}`
-        const sqlResp = await llm.chat.completions.create({
-          model: llm.modelName,
-          temperature: 0.1,
-          max_tokens: 500,
-          messages: [{ role: 'user', content: rawSqlPrompt }]
-        })
-        const rawCandidate = (sqlResp.choices?.[0]?.message?.content || '').trim()
-        const rawCheck = sanitizeAndValidateSelectSql(rawCandidate, 200)
-        if (rawCheck.noSql) {
-          aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
-        } else if (rawCheck.valid) {
-          aiPlan = { ...(aiPlan || {}), needsSql: true, sql: rawCheck.sql }
+          const sqlResp = await llm.chat.completions.create({
+            model: llm.modelName,
+            temperature: 0.1,
+            max_tokens: 500,
+            messages: [{ role: 'user', content: rawSqlPrompt }]
+          })
+          const rawCandidate = (sqlResp.choices?.[0]?.message?.content || '').trim()
+          const rawCheck = sanitizeAndValidateSelectSql(rawCandidate, 200)
+          if (rawCheck.noSql) {
+            aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
+          } else if (rawCheck.valid) {
+            aiPlan = { ...(aiPlan || {}), needsSql: true, sql: rawCheck.sql }
+          }
+        } catch (err) {
+          console.warn('Copilot raw-SQL recovery error:', err.message)
         }
-      } catch (err) {
-        console.warn('Copilot raw-SQL recovery error:', err.message)
       }
     }
   } else if (!llm) {
@@ -1173,6 +1188,10 @@ User Question: ${query}`
       : (llmErrorMsg || 'LLM service is unavailable.')
   }
 
+  const useAdvisoryLlmSynthesis = Boolean(
+    llm && llmReachable && isAdvisoryOrWhatIf && (!executedSql || sqlError)
+  )
+
   // 4. Backend chart validation & selection
   const { visualization, table } = selectAndValidateVisualization({
     query,
@@ -1183,17 +1202,32 @@ User Question: ${query}`
 
   // 5. Grounded natural-language executive answer (DBSense AI synthesis parity)
   let answer = ''
-  if (explicitNoSql) {
+  if (explicitNoSql || useAdvisoryLlmSynthesis) {
     if (llm && llmReachable) {
+      let baselineBlock = ''
+      if (isAdvisoryOrWhatIf) {
+        try {
+          const fin = await computeFinancialHealth(ctx)
+          if (fin?.supported) {
+            const sym = /(_inr|\binr\b|rupee)/i.test(schemaPrompt) ? '₹' : '$'
+            const timelineTail = Array.isArray(fin.pnlTimeline) ? fin.pnlTimeline.slice(-4) : []
+            baselineBlock = `\n\nCOMPUTED DATASET FINANCIAL BASELINE:\n- Net Revenue: ${sym}${fin.summary.netRevenue.toLocaleString()}\n- Total Expenses / COGS: ${sym}${fin.summary.totalExpenses.toLocaleString()}\n- Net Profit: ${sym}${fin.summary.netProfit.toLocaleString()} (${fin.summary.netMarginPct}% net margin)\n- Recent Period Breakdown: ${JSON.stringify(timelineTail)}`
+          }
+        } catch {}
+      }
       try {
         const convMessages = [
           {
             role: 'system',
             content: `You are DBSense Business Copilot, an expert Database Architect and Business Intelligence Analyst.
-Use the provided context to accurately answer the user's question about their schema, KPI glossary, or data without inventing tables, columns, or metrics.
+Use the provided context and computed dataset baseline to answer the user's question accurately and practically in clean Markdown.
+Rules:
+- Never fabricate historical figures; use ONLY numbers present in the Context or COMPUTED DATASET FINANCIAL BASELINE.
+- For what-if / promotion / pricing scenarios (e.g., BOGO, discounts), compute the break-even unit/footfall math and profit impact explicitly using the dataset's actual margin and revenue figures, and clearly state any data limitations (e.g., if customer footfall elasticity isn't directly observed in historical sales).
+- Do NOT write Python/matplotlib code or ASCII charts unless the user asked for code.
 
 Context:
-${schemaPrompt}`
+${schemaPrompt}${baselineBlock}`
           },
           ...(Array.isArray(chatHistory) ? chatHistory : [])
             .slice(-4)
@@ -1207,10 +1241,11 @@ ${schemaPrompt}`
         const convResp = await llm.chat.completions.create({
           model: llm.modelName,
           temperature: 0.2,
-          max_tokens: 900,
+          max_tokens: 950,
           messages: convMessages
         })
         answer = convResp.choices?.[0]?.message?.content?.trim() || aiPlan?.answerPrefix || 'How can I help analyze your business data?'
+        if (useAdvisoryLlmSynthesis) sqlError = null
       } catch {
         answer = aiPlan?.answerPrefix || 'Ask a question about your tables, metrics, or trends.'
       }
@@ -1223,11 +1258,12 @@ ${schemaPrompt}`
       try {
         const fin = await computeFinancialHealth(ctx)
         if (fin?.supported) {
-          baselineSummary = `\n\n**Dataset Baseline (${ctx.tables[0]?.name || 'Active Data'}):**\n- **Net Revenue**: $${fin.summary.netRevenue.toLocaleString()}\n- **Expenses / COGS**: $${fin.summary.totalExpenses.toLocaleString()}\n- **Net Profit**: $${fin.summary.netProfit.toLocaleString()} (**${fin.summary.netMarginPct}%** net margin)`
+          const sym = /(_inr|\binr\b|rupee)/i.test(schemaPrompt) ? '₹' : '$'
+          baselineSummary = `\n\n**Dataset Baseline (${ctx.tables[0]?.name || 'Active Data'}):**\n- **Net Revenue**: ${sym}${fin.summary.netRevenue.toLocaleString()}\n- **Expenses / COGS**: ${sym}${fin.summary.totalExpenses.toLocaleString()}\n- **Net Profit**: ${sym}${fin.summary.netProfit.toLocaleString()} (**${fin.summary.netMarginPct}%** net margin)`
         }
       } catch {}
       const colNames = (tables[0]?.columns || []).map((c) => c.name).slice(0, 12).join(', ')
-      answer = `I cannot run full custom AI scenario reasoning right now because **${sqlError}**${baselineSummary}\n\n- **Active Columns (${tables[0]?.name || 'dataset'})**: ${colNames || 'N/A'}\n- **Note on What-If / BOGO Modeling**: A Buy-1-Get-1-Free scheme halves effective revenue per unit (-50% realized unit price), so footfall/units must **at least double (+100% volume)** just to match top-line revenue—and even more to preserve profit unless gross margin exceeds 50%. Configure a valid \`GROQ_API_KEY\` in \`.env\` (or local Ollama) to get tailored AI answers against your dataset.`
+      answer = `I cannot run full custom AI scenario reasoning right now because **${sqlError}**${baselineSummary}\n\n- **Active Columns (${tables[0]?.name || 'dataset'})**: ${colNames || 'N/A'}\n- **Note on What-If / BOGO Modeling**: A Buy-1-Get-1-Free scheme halves effective revenue per unit (-50% realized unit price), so footfall/units must **at least double (+100% volume)** just to match top-line revenue—and even more to preserve profit unless gross margin exceeds 50%.`
     } else {
       answer = `Unable to answer with AI right now: **${sqlError}**.`
     }
@@ -1242,6 +1278,7 @@ Use the executed SQL query and exact query results below to answer the user's qu
 Rules:
 - Use ONLY numbers and values present in the Query Execution Results. Never fabricate or extrapolate missing rows.
 - When helpful for multi-row comparisons, include key figures cleanly (bullet points or a compact Markdown table).
+- The UI ALREADY renders an interactive chart (when applicable) and "Inspect SQL" / "View Table" buttons. Do NOT write Python, matplotlib, ASCII bar charts (█), or duplicate SQL code blocks in your text unless the user explicitly asks for code or SQL.
 
 Context:
 ${schemaPrompt.slice(0, 2500)}
