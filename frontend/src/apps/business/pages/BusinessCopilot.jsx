@@ -94,6 +94,14 @@ function extractKeyValueMetricsFromAnswer(answerText) {
 function deriveChartFromResponse(data, userQuery) {
   if (!data) return null
 
+  // Respect explicit backend decision when visualization is omitted/none
+  if (
+    Object.prototype.hasOwnProperty.call(data, 'visualization') &&
+    (data.visualization === null || data.visualization?.type === 'none')
+  ) {
+    return null
+  }
+
   if (data.visualization && data.visualization.type !== 'none' && Array.isArray(data.visualization.data) && data.visualization.data.length > 0) {
     const viz = data.visualization
     const vizType = String(viz.type || viz.chartType || 'bar').toLowerCase()
