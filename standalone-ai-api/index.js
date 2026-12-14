@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import axios from 'axios';
 
 dotenv.config();
-
+// my name is atharva
 const app = express();
 const PORT = process.env.PORT || 4000;
 const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
