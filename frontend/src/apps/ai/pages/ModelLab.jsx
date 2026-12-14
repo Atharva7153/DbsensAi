@@ -17,7 +17,8 @@ import { loadAnalysis, DATASETS, isCustomDatasetKey } from '../../../shared/lib/
 export default function ModelLab() {
   const [analysis] = useState(() => loadAnalysis())
   const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
-  const isCustom = isCustomDatasetKey(currentDatasetKey)
+  const isBuiltInDemo = Boolean(DATASETS[currentDatasetKey])
+  const isCustom = isCustomDatasetKey(currentDatasetKey) || (!isBuiltInDemo && Boolean(analysis.customData || analysis.tables?.length))
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
   const allTables = useMemo(() => analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [], [analysis, datasetMeta])
 
@@ -91,6 +92,7 @@ export default function ModelLab() {
       const res = await apiPost('/api/ml/recommend-preprocessing', {
         table_name: isCustom ? selectedTableName : undefined,
         target_column: tgt,
+        task_type: taskTypeOverride === 'auto' ? undefined : taskTypeOverride,
         data: sampleRows,
         db_config: analysis.dbConfig || analysis.customData?.dbConfig || undefined
       })
@@ -98,20 +100,20 @@ export default function ModelLab() {
         setAdvice(res.data)
         setPrepConfig(res.data.recommended_config)
       } else {
-        setError(res.data?.error || 'Failed to analyze preprocessing options.')
+        setError(res.data?.error || res.data?.detail || 'Failed to analyze preprocessing options.')
       }
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Failed to get preprocessing recommendations.')
+      setError(err.response?.data?.error || err.response?.data?.detail || err.message || 'Failed to get preprocessing recommendations.')
     } finally {
       setLoadingAdvice(false)
     }
   }
 
   useEffect(() => {
-    if (targetCol && (selectedTableName || sampleRows.length > 0)) {
+    if (targetCol && allColumns.includes(targetCol) && (selectedTableName || sampleRows.length > 0)) {
       fetchRecommendations(targetCol)
     }
-  }, [selectedTableName, targetCol])
+  }, [selectedTableName, targetCol, taskTypeOverride])
 
   const handleModeSwitch = (mode) => {
     setPrepMode(mode)
@@ -189,10 +191,10 @@ export default function ModelLab() {
       if (finalResult?.success) {
         setBenchmarkResult(finalResult)
       } else {
-        setError(finalResult?.error || 'Benchmark failed.')
+        setError(finalResult?.error || finalResult?.detail || 'Benchmark failed.')
       }
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Benchmark execution failed.')
+      setError(err.response?.data?.error || err.response?.data?.detail || err.message || 'Benchmark execution failed.')
     } finally {
       setRunningBenchmark(false)
       setJobProgressLabel('')
@@ -465,6 +467,8 @@ export default function ModelLab() {
               {(advice.suggestions || []).map(sug => {
                 const val = prepConfig[sug.field]
                 const isOn = Array.isArray(val) ? val.length > 0 : (typeof val === 'boolean' ? val : val !== 'none')
+                const isRequired = sug.field === 'numeric_imputation'
+                const noDropCols = sug.field === 'drop_columns' && (advice.recommended_config?.drop_columns || []).length === 0
                 return (
                   <div
                     key={sug.id}
@@ -474,14 +478,24 @@ export default function ModelLab() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-white text-sm">{sug.title}</span>
-                      <button
-                        onClick={() => toggleSuggestion(sug)}
-                        className={`px-3 py-1 rounded-lg font-bold text-[11px] ${
-                          isOn ? 'bg-green-500/20 text-green-300 border border-green-500/30' : 'bg-dark-800 text-gray-400 border border-white/10'
-                        }`}
-                      >
-                        {isOn ? 'Enabled' : 'Disabled'}
-                      </button>
+                      {isRequired ? (
+                        <span className="px-3 py-1 rounded-lg font-bold text-[11px] bg-primary/20 text-primary border border-primary/30">
+                          Required
+                        </span>
+                      ) : noDropCols ? (
+                        <span className="px-3 py-1 rounded-lg font-bold text-[11px] bg-dark-800 text-gray-400 border border-white/10">
+                          None Needed
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => toggleSuggestion(sug)}
+                          className={`px-3 py-1 rounded-lg font-bold text-[11px] ${
+                            isOn ? 'bg-green-500/20 text-green-300 border border-green-500/30' : 'bg-dark-800 text-gray-400 border border-white/10'
+                          }`}
+                        >
+                          {isOn ? 'Enabled' : 'Disabled'}
+                        </button>
+                      )}
                     </div>
                     <p className="text-gray-300">{sug.reason}</p>
                     {sug.options && (
@@ -593,6 +607,7 @@ export default function ModelLab() {
                     onChange={e => setPrepConfig(p => ({ ...p, cv_folds: Number(e.target.value) }))}
                     className="w-full bg-dark-800 border border-white/10 rounded-lg px-3 py-2 text-white"
                   >
+                    <option value={2}>2-Fold CV</option>
                     <option value={3}>3-Fold CV</option>
                     <option value={5}>5-Fold CV</option>
                   </select>
@@ -615,6 +630,16 @@ export default function ModelLab() {
                     />
                     Parse Dirty Numeric Strings
                   </label>
+                  {(taskTypeOverride === 'classification' || (taskTypeOverride === 'auto' && advice.task_type === 'classification')) && (
+                    <label className="flex items-center gap-2 text-gray-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={prepConfig.handle_imbalance}
+                        onChange={e => setPrepConfig(p => ({ ...p, handle_imbalance: e.target.checked }))}
+                      />
+                      Balance Class Weights
+                    </label>
+                  )}
                 </div>
               </div>
 
@@ -865,7 +890,14 @@ export default function ModelLab() {
                           #{rank}
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 font-semibold text-white">{row.algorithm}</td>
+                      <td className="px-3 py-2.5 font-semibold text-white" title={row.error || ''}>
+                        {row.algorithm}
+                        {row.error && (
+                          <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/30">
+                            Failed
+                          </span>
+                        )}
+                      </td>
                       {isClassification ? (
                         <>
                           <td className="px-3 py-2.5 font-mono font-bold text-green-300">{row.f1 ?? p.f1 ?? score ?? 'Err'}</td>

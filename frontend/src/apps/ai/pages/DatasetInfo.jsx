@@ -20,7 +20,8 @@ function corrColor(val) {
 export default function DatasetInfo() {
   const [analysis] = useState(() => loadAnalysis())
   const currentDatasetKey = analysis.datasetKey || 'E-Commerce Dataset'
-  const isCustom = isCustomDatasetKey(currentDatasetKey)
+  const isBuiltInDemo = Boolean(DATASETS[currentDatasetKey])
+  const isCustom = isCustomDatasetKey(currentDatasetKey) || (!isBuiltInDemo && Boolean(analysis.customData || analysis.tables?.length))
   const datasetMeta = isCustom ? null : (DATASETS[currentDatasetKey] || DATASETS['E-Commerce Dataset'])
   const allTables = useMemo(() => analysis.tables || analysis.customData?.tables || datasetMeta?.tables || [], [analysis, datasetMeta])
 
@@ -58,10 +59,10 @@ export default function DatasetInfo() {
       if (res.data?.success) {
         setProfile(res.data)
       } else {
-        setError(res.data?.error || 'Failed to load dataset profile.')
+        setError(res.data?.error || res.data?.detail || 'Failed to load dataset profile.')
       }
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Failed to compute EDA profile.')
+      setError(err.response?.data?.error || err.response?.data?.detail || err.message || 'Failed to compute EDA profile.')
     } finally {
       setLoading(false)
     }
@@ -84,10 +85,10 @@ export default function DatasetInfo() {
       if (res.data?.success) {
         setAiSummary(res.data.summary)
       } else {
-        setAiSummary('Could not generate AI summary: ' + (res.data?.error || 'Unknown error'))
+        setAiSummary('Could not generate AI summary: ' + (res.data?.error || res.data?.detail || 'Unknown error'))
       }
     } catch (err) {
-      setAiSummary('AI summary unavailable: ' + (err.response?.data?.error || err.message))
+      setAiSummary('AI summary unavailable: ' + (err.response?.data?.error || err.response?.data?.detail || err.message))
     } finally {
       setLoadingAi(false)
     }
@@ -108,6 +109,16 @@ export default function DatasetInfo() {
   const corrMatrix = useMemo(() => {
     if (!profile?.correlation) return []
     return corrMethod === 'spearman' ? profile.correlation.spearman : profile.correlation.pearson
+  }, [profile, corrMethod])
+
+  const sortedCorrPairs = useMemo(() => {
+    const pairs = [...(profile?.correlation?.top_pairs || [])]
+    pairs.sort((a, b) => {
+      const va = Math.abs(corrMethod === 'spearman' ? (a.spearman ?? 0) : (a.pearson ?? 0))
+      const vb = Math.abs(corrMethod === 'spearman' ? (b.spearman ?? 0) : (b.pearson ?? 0))
+      return vb - va
+    })
+    return pairs
   }, [profile, corrMethod])
 
   return (
@@ -250,19 +261,27 @@ export default function DatasetInfo() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5">
-                  {previewRows.map((row, idx) => (
-                    <tr key={idx} className="hover:bg-white/5">
-                      {(profile.preview.columns || []).map(col => {
-                        const val = row[col]
-                        const isNull = val === null || val === undefined
-                        return (
-                          <td key={col} className={`px-3 py-2 whitespace-nowrap max-w-[220px] truncate ${isNull ? 'text-red-400 italic' : 'text-gray-200'}`}>
-                            {isNull ? 'NULL' : String(val)}
-                          </td>
-                        )
-                      })}
+                  {previewRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={Math.max(1, (profile.preview.columns || []).length)} className="px-4 py-6 text-center text-gray-500">
+                        No rows found in this table.
+                      </td>
                     </tr>
-                  ))}
+                  ) : (
+                    previewRows.map((row, idx) => (
+                      <tr key={idx} className="hover:bg-white/5">
+                        {(profile.preview.columns || []).map(col => {
+                          const val = row[col]
+                          const isNull = val === null || val === undefined
+                          return (
+                            <td key={col} className={`px-3 py-2 whitespace-nowrap max-w-[220px] truncate ${isNull ? 'text-red-400 italic' : 'text-gray-200'}`}>
+                              {isNull ? 'NULL' : String(val)}
+                            </td>
+                          )
+                        })}
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -541,24 +560,32 @@ export default function DatasetInfo() {
                 </div>
 
                 <div className="space-y-3">
-                  <h3 className="text-sm font-bold text-gray-300">Strongest Pairs</h3>
-                  {profile.correlation.top_pairs.slice(0, 6).map((p, i) => (
-                    <div key={i} className="p-3 rounded-xl bg-dark-900/70 border border-white/10 text-xs flex justify-between items-center">
-                      <div className="min-w-0 pr-2">
-                        <p className="font-semibold text-white truncate">{p.col1} ↔ {p.col2}</p>
-                        <p className="text-[11px] text-gray-400">{p.strength} (Spearman: {p.spearman})</p>
+                  <h3 className="text-sm font-bold text-gray-300">
+                    Strongest Pairs ({corrMethod === 'spearman' ? 'Spearman' : 'Pearson'})
+                  </h3>
+                  {sortedCorrPairs.slice(0, 6).map((p, i) => {
+                    const activeVal = corrMethod === 'spearman' ? p.spearman : p.pearson
+                    const altLabel = corrMethod === 'spearman' ? `Pearson: ${p.pearson}` : `Spearman: ${p.spearman}`
+                    return (
+                      <div key={i} className="p-3 rounded-xl bg-dark-900/70 border border-white/10 text-xs flex justify-between items-center">
+                        <div className="min-w-0 pr-2">
+                          <p className="font-semibold text-white truncate">{p.col1} ↔ {p.col2}</p>
+                          <p className="text-[11px] text-gray-400">{p.strength} ({altLabel})</p>
+                        </div>
+                        <span className={`font-mono font-bold ${activeVal >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                          {activeVal}
+                        </span>
                       </div>
-                      <span className={`font-mono font-bold ${p.pearson >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                        {p.pearson}
-                      </span>
-                    </div>
-                  ))}
+                    )
+                  })}
                   {profile.correlation.multicollinearity_alerts.length > 0 && (
                     <div className="p-3 rounded-xl bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-200 flex items-start gap-2">
                       <FileWarning className="w-4 h-4 shrink-0 mt-0.5 text-yellow-400" />
-                      <div>
-                        <p className="font-bold">Multicollinearity Alert</p>
-                        <p>{profile.correlation.multicollinearity_alerts[0].col1} &amp; {profile.correlation.multicollinearity_alerts[0].col2} ({profile.correlation.multicollinearity_alerts[0].pearson})</p>
+                      <div className="space-y-1">
+                        <p className="font-bold">Multicollinearity Alert ({profile.correlation.multicollinearity_alerts.length})</p>
+                        {profile.correlation.multicollinearity_alerts.slice(0, 4).map((al, idx) => (
+                          <p key={idx}>{al.col1} &amp; {al.col2} ({al.pearson})</p>
+                        ))}
                       </div>
                     </div>
                   )}

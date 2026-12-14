@@ -22,38 +22,51 @@ from llm_factory import invoke_llm
 router = APIRouter(prefix="/api/ml", tags=["Machine Learning"])
 
 
+_NUMERIC_TEXT_RE = re.compile(
+    r"^\s*([+-])?\s*(?:rs\.?|[$€£₹¥])?\s*([+-])?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*(%|k|m|mn|b|bn|l|cr|crore)?\s*$",
+    re.IGNORECASE,
+)
+
+
 def extract_number(val):
-    if pd.isna(val):
+    if pd.isna(val) or isinstance(val, bool):
         return np.nan
     if isinstance(val, (int, float)):
-        return float(val)
+        return float(val) if np.isfinite(val) else np.nan
 
-    val_str = str(val).strip().upper()
+    val_str = str(val).strip()
     if not val_str:
         return np.nan
 
-    multiplier = 1
-    if val_str.endswith("K"):
-        multiplier = 1000
-        val_str = val_str[:-1]
-    elif val_str.endswith("M") or val_str.endswith("MN"):
-        multiplier = 1000000
-        val_str = val_str[:-1] if val_str.endswith("M") else val_str[:-2]
-    elif val_str.endswith("B") or val_str.endswith("BN"):
-        multiplier = 1000000000
-        val_str = val_str[:-1] if val_str.endswith("B") else val_str[:-2]
-    elif val_str.endswith("L"):
-        multiplier = 100000
-        val_str = val_str[:-1]
-    elif val_str.endswith("CR") or val_str.endswith("CRORE"):
-        multiplier = 10000000
-        val_str = val_str[:-2] if val_str.endswith("CR") else val_str[:-5]
+    match = _NUMERIC_TEXT_RE.match(val_str)
+    if not match:
+        return np.nan
 
-    val_str = re.sub(r"[^\d.-]", "", val_str)
+    sign_pre, sign_post, num_part, suffix = match.groups()
+    sign = -1.0 if (sign_pre == "-" or sign_post == "-") else 1.0
+    if sign_pre == "-" and sign_post == "-":
+        return np.nan
+
     try:
-        return float(val_str) * multiplier
+        base = float(num_part.replace(",", ""))
     except ValueError:
         return np.nan
+
+    multiplier = 1.0
+    if suffix:
+        s = suffix.upper()
+        if s == "K":
+            multiplier = 1000.0
+        elif s in ("M", "MN"):
+            multiplier = 1000000.0
+        elif s in ("B", "BN"):
+            multiplier = 1000000000.0
+        elif s == "L":
+            multiplier = 100000.0
+        elif s in ("CR", "CRORE"):
+            multiplier = 10000000.0
+
+    return sign * base * multiplier
 
 
 class ClusterRequest(BaseModel):
@@ -92,7 +105,10 @@ def run_clustering(req: ClusterRequest):
         numeric_cols = []
         categorical_cols = []
         for col in features:
-            if pd.api.types.is_numeric_dtype(X[col]):
+            if pd.api.types.is_bool_dtype(X[col]):
+                X[col] = X[col].astype(float)
+                numeric_cols.append(col)
+            elif pd.api.types.is_numeric_dtype(X[col]):
                 numeric_cols.append(col)
             else:
                 parsed = X[col].apply(extract_number)
@@ -147,12 +163,16 @@ def run_clustering(req: ClusterRequest):
             }
             for f in features:
                 val = df.iloc[i][f]
-                if pd.isna(val):
+                if isinstance(val, (dict, list, tuple, set)):
+                    val = json.dumps(list(val) if isinstance(val, set) else val, default=str)
+                elif pd.isna(val):
                     val = None
+                elif isinstance(val, (bool, np.bool_)):
+                    val = bool(val)
                 elif isinstance(val, (np.integer, int)):
                     val = int(val)
                 elif isinstance(val, (np.floating, float)):
-                    val = float(val)
+                    val = float(val) if np.isfinite(val) else None
                 item[f] = val
             plot_data.append(item)
 
