@@ -7,11 +7,22 @@ const STOPWORDS = new Set([
 ])
 
 function tokenize(text) {
-  return String(text || '')
+  const rawTokens = String(text || '')
     .toLowerCase()
     .replace(/[^a-z0-9_]+/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w))
+
+  const expanded = []
+  for (const tok of rawTokens) {
+    expanded.push(tok)
+    if (tok.includes('_')) {
+      for (const sub of tok.split('_')) {
+        if (sub.length > 1 && !STOPWORDS.has(sub)) expanded.push(sub)
+      }
+    }
+  }
+  return expanded
 }
 
 /**
@@ -251,8 +262,31 @@ export async function retrieveBusinessRagChunks({ workspaceId, query, sourceIds 
 
   scored.sort((a, b) => b.score - a.score)
 
+  // Ensure diverse context (don't let many SCHEMA chunks crowd out DATA/PROFILING/QUALITY chunks)
+  const selected = []
+  const pickedIds = new Set()
+  const perTypeCap = { SCHEMA: Math.max(2, Math.ceil(topK / 2)), PROFILING: 2, DATA: 2, RELATIONSHIP: 1, QUALITY: 1 }
+  const typeCounts = {}
+
+  for (const ch of scored) {
+    if (selected.length >= topK) break
+    const cap = perTypeCap[ch.chunkType] ?? 2
+    if ((typeCounts[ch.chunkType] || 0) < cap) {
+      selected.push(ch)
+      pickedIds.add(ch.chunkId)
+      typeCounts[ch.chunkType] = (typeCounts[ch.chunkType] || 0) + 1
+    }
+  }
+  for (const ch of scored) {
+    if (selected.length >= topK) break
+    if (!pickedIds.has(ch.chunkId)) {
+      selected.push(ch)
+      pickedIds.add(ch.chunkId)
+    }
+  }
+
   return {
-    chunks: scored.slice(0, topK),
+    chunks: selected,
     totalChunks: allChunks.length,
     latencyMs: Math.max(1, Date.now() - start)
   }
