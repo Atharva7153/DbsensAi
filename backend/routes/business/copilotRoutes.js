@@ -16,6 +16,7 @@ import { computeCustomerIntelligence } from './customerIntelEngine.js'
 import { computeOperationsEfficiency } from './operationsEngine.js'
 import { detectBusinessOpportunities } from './opportunityEngine.js'
 import { generatePrescriptivePlan } from './prescriptiveEngine.js'
+import { loadWhatIfWorkspaceData, parseWhatIfPrompt, runFullWhatIfSimulation } from './whatIfEngine.js'
 import { computeTimeSeriesForecast } from './forecastEngine.js'
 import { pickTableForDomain } from './semanticModelEngine.js'
 
@@ -564,6 +565,9 @@ function summarizeRowsDeterministically(query, rows, visualization) {
 
 function detectCopilotAnalyticalIntent(query) {
   const q = String(query || '').toLowerCase()
+  if (/\b(what\s+if|suppose|if\s+i\s+(?:add|give|offer|apply|run|increase|raise|cut|reduce|drop)|if\s+we\s+(?:add|give|offer|apply|run|increase|raise|cut|reduce|drop))\b/.test(q)) {
+    return { type: 'what_if', query: String(query || '').trim() }
+  }
   if (/\b(why|reason|cause|driver|drop|decreas|declin|fell|shrink)/.test(q) && /\b(profit|margin|sales|revenue|income|order)/.test(q)) {
     return { type: 'root_cause', metric: /\b(sales|revenue|order)/.test(q) && !/\bprofit|margin/.test(q) ? 'revenue' : 'profit' }
   }
@@ -597,8 +601,58 @@ function detectCopilotAnalyticalIntent(query) {
   return null
 }
 
+function detectWorkspaceCurrencySymbol(ctx) {
+  const allCols = (ctx?.tables || [])
+    .flatMap((t) => (t.columns || []).map((c) => c.name || ''))
+    .join(' ')
+  if (/(_inr|\binr\b|rupee|₹)/i.test(allCols)) return '₹'
+  if (/(_eur|\beur\b|€)/i.test(allCols)) return '€'
+  if (/(_gbp|\bgbp\b|£)/i.test(allCols)) return '£'
+  return '$'
+}
+
 async function runIntentAnalyticalEngine(intent, ctx, req) {
   if (!intent) return null
+  const sym = detectWorkspaceCurrencySymbol(ctx)
+  if (intent.type === 'what_if') {
+    const workspaceData = await loadWhatIfWorkspaceData(ctx)
+    if (!workspaceData.supported) return null
+    const parsed = await parseWhatIfPrompt({
+      prompt: intent.query,
+      dimensions: workspaceData.dimensions,
+      req
+    })
+    const sim = await runFullWhatIfSimulation({
+      ctx,
+      workspaceData,
+      scope: parsed.scope,
+      levers: parsed.levers,
+      prompt: intent.query
+    })
+    if (!sim.supported) return null
+    const comparisonRows = [
+      { metric: 'Net Revenue', baseline: sim.baseline.revenue, simulated: sim.projected.revenue, delta: sim.deltas.revenueDelta },
+      { metric: 'Total Expenses', baseline: sim.baseline.totalExpenses, simulated: sim.projected.totalExpenses, delta: Number((sim.projected.totalExpenses - sim.baseline.totalExpenses).toFixed(2)) },
+      { metric: 'Net Profit', baseline: sim.baseline.profit, simulated: sim.projected.profit, delta: sim.deltas.profitDelta }
+    ]
+    return {
+      answer: `${sim.narrative}\n\n[Open & tweak this scenario in the **What-If Simulator** →](/what-if?prompt=${encodeURIComponent(intent.query)})`,
+      visualization: {
+        type: 'bar',
+        title: `What-If Impact (${sim.scope?.label || 'All'})`,
+        xKey: 'metric',
+        series: [
+          { dataKey: 'baseline', label: `Baseline (${sym})` },
+          { dataKey: 'simulated', label: `Simulated (${sym})` }
+        ],
+        valueFormat: 'currency',
+        currencySymbol: sym,
+        data: comparisonRows
+      },
+      table: { columns: ['metric', 'baseline', 'simulated', 'delta'], rows: comparisonRows },
+      engine: 'whatIfEngine'
+    }
+  }
   if (intent.type === 'root_cause') {
     const rca = await computeRootCauseAnalysis(ctx, { metric: intent.metric })
     if (!rca.supported) return null
@@ -612,8 +666,9 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
         type: 'bar',
         title: `Root-Cause Drivers (${rca.baselinePeriod} → ${rca.currentPeriod})`,
         xKey: 'driver',
-        series: [{ dataKey: 'impact', label: 'Impact ($)' }],
+        series: [{ dataKey: 'impact', label: `Impact (${sym})` }],
         valueFormat: 'currency',
+        currencySymbol: sym,
         data: chartData
       },
       table: { columns: ['driver', 'impact'], rows: chartData },
@@ -634,8 +689,8 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
         margin_pct: it.marginPct
       }))
       const answer = losers.length > 0
-        ? `Detected **${losers.length}** loss-making product/service(s) and **$${fin.lossDetection.totalLossExposure.toLocaleString()}** total loss/leakage exposure (including **$${fin.summary.totalRefunds.toLocaleString()}** in refunds). Worst item: **${losers[0].name}** ($${losers[0].profit.toLocaleString()} profit, ${losers[0].marginPct}% margin).`
-        : `No negative-margin items detected. Total refunds are **$${fin.summary.totalRefunds.toLocaleString()}** and discounts are **$${fin.summary.totalDiscounts.toLocaleString()}**.`
+        ? `Detected **${losers.length}** loss-making product/service(s) and **${sym}${fin.lossDetection.totalLossExposure.toLocaleString()}** total loss/leakage exposure (including **${sym}${fin.summary.totalRefunds.toLocaleString()}** in refunds). Worst item: **${losers[0].name}** (${sym}${losers[0].profit.toLocaleString()} profit, ${losers[0].marginPct}% margin).`
+        : `No negative-margin items detected. Total refunds are **${sym}${fin.summary.totalRefunds.toLocaleString()}** and discounts are **${sym}${fin.summary.totalDiscounts.toLocaleString()}**.`
       return {
         answer,
         visualization: rows.length > 0 ? {
@@ -644,6 +699,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
           xKey: 'item',
           series: [{ dataKey: losers.length ? 'profit' : 'refunds', label: losers.length ? 'Profit' : 'Refunds' }],
           valueFormat: 'currency',
+          currencySymbol: sym,
           data: rows
         } : null,
         table: rows.length > 0 ? { columns: Object.keys(rows[0]), rows } : null,
@@ -653,7 +709,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
     if (intent.type === 'expense_analysis') {
       const exps = fin.biggestExpenses.slice(0, 10)
       const answer = exps.length > 0
-        ? `Total costs/expenses are **$${fin.summary.totalExpenses.toLocaleString()}** (${fin.summary.expenseRatioPct}% of net revenue${fin.summary.expenseGrowthPct !== null ? `, ${fin.summary.expenseGrowthPct >= 0 ? '+' : ''}${fin.summary.expenseGrowthPct}% MoM` : ''}). Top expense category: **${exps[0].category}** at **$${exps[0].amount.toLocaleString()}** (${exps[0].sharePct}% share).`
+        ? `Total costs/expenses are **${sym}${fin.summary.totalExpenses.toLocaleString()}** (${fin.summary.expenseRatioPct}% of net revenue${fin.summary.expenseGrowthPct !== null ? `, ${fin.summary.expenseGrowthPct >= 0 ? '+' : ''}${fin.summary.expenseGrowthPct}% MoM` : ''}). Top expense category: **${exps[0].category}** at **${sym}${exps[0].amount.toLocaleString()}** (${exps[0].sharePct}% share).`
         : `No explicit cost or expense columns were found in the active tables.`
       return {
         answer,
@@ -663,6 +719,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
           xKey: 'category',
           series: [{ dataKey: 'amount', label: 'Amount' }],
           valueFormat: 'currency',
+          currencySymbol: sym,
           data: exps
         } : null,
         table: exps.length > 0 ? { columns: ['category', 'amount', 'sharePct', 'momGrowthPct'], rows: exps } : null,
@@ -670,7 +727,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
       }
     }
     const s = fin.summary
-    const answer = `**Financial Health Score: ${fin.financialHealthScore}/100 (${fin.healthGrade})**\n- **Net Revenue**: $${s.netRevenue.toLocaleString()}${s.revenueGrowthPct !== null ? ` (${s.revenueGrowthPct >= 0 ? '+' : ''}${s.revenueGrowthPct}% MoM)` : ''}\n- **Total Expenses**: $${s.totalExpenses.toLocaleString()}\n- **Net Profit**: $${s.netProfit.toLocaleString()} (**${s.netMarginPct}%** net margin)\n- **Loss/Leakage Exposure**: $${fin.lossDetection.totalLossExposure.toLocaleString()}`
+    const answer = `**Financial Health Score: ${fin.financialHealthScore}/100 (${fin.healthGrade})**\n- **Net Revenue**: ${sym}${s.netRevenue.toLocaleString()}${s.revenueGrowthPct !== null ? ` (${s.revenueGrowthPct >= 0 ? '+' : ''}${s.revenueGrowthPct}% MoM)` : ''}\n- **Total Expenses**: ${sym}${s.totalExpenses.toLocaleString()}\n- **Net Profit**: ${sym}${s.netProfit.toLocaleString()} (**${s.netMarginPct}%** net margin)\n- **Loss/Leakage Exposure**: ${sym}${fin.lossDetection.totalLossExposure.toLocaleString()}`
     return {
       answer,
       visualization: fin.pnlTimeline.length > 0 ? {
@@ -679,6 +736,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
         xKey: 'period',
         series: [{ dataKey: 'revenue', label: 'Revenue' }, { dataKey: 'netProfit', label: 'Net Profit' }],
         valueFormat: 'currency',
+        currencySymbol: sym,
         data: fin.pnlTimeline
       } : null,
       table: fin.pnlTimeline.length > 0 ? { columns: ['period', 'revenue', 'totalCosts', 'netProfit', 'netMarginPct'], rows: fin.pnlTimeline } : null,
@@ -706,13 +764,14 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
     if (!fc.supported) return null
     const chartRows = fc.timeline.map((t) => ({ period: t.period, actual: t.actual, forecast: t.forecast }))
     return {
-      answer: `Using **${fc.selectedModel.label}**, next period (**${fc.summary.nextPeriod}**) ${revCol} is projected at **$${fc.summary.nextPeriodForecast.toLocaleString()}** (${fc.summary.nextPeriodChangePct >= 0 ? '+' : ''}${fc.summary.nextPeriodChangePct}% vs ${fc.summary.lastActualPeriod}). 3-month projected total: **$${fc.summary.projectedHorizonTotal.toLocaleString()}**.`,
+      answer: `Using **${fc.selectedModel.label}**, next period (**${fc.summary.nextPeriod}**) ${revCol} is projected at **${sym}${fc.summary.nextPeriodForecast.toLocaleString()}** (${fc.summary.nextPeriodChangePct >= 0 ? '+' : ''}${fc.summary.nextPeriodChangePct}% vs ${fc.summary.lastActualPeriod}). 3-month projected total: **${sym}${fc.summary.projectedHorizonTotal.toLocaleString()}**.`,
       visualization: {
         type: 'line',
         title: `${revCol} Forecast (${fc.selectedModel.label})`,
         xKey: 'period',
         series: [{ dataKey: 'actual', label: 'Actual' }, { dataKey: 'forecast', label: 'Forecast' }],
         valueFormat: 'currency',
+        currencySymbol: sym,
         data: chartRows
       },
       table: { columns: ['period', 'actual', 'forecast'], rows: chartRows },
@@ -724,13 +783,14 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
     if (!cust.supported) return null
     const s = cust.summary
     return {
-      answer: `Analyzed **${s.totalCustomers}** customers: **${s.repeatPurchaseRatePct}%** repeat-purchase rate, **${s.retentionRatePct}%** retention, **$${s.avgClv.toLocaleString()}** average CLV, and **${s.atRiskVipCount}** At-Risk VIPs. Top segment by revenue: **${cust.rfmSegments[0]?.segment}** ($${cust.rfmSegments[0]?.revenue.toLocaleString()}).`,
+      answer: `Analyzed **${s.totalCustomers}** customers: **${s.repeatPurchaseRatePct}%** repeat-purchase rate, **${s.retentionRatePct}%** retention, **${sym}${s.avgClv.toLocaleString()}** average CLV, and **${s.atRiskVipCount}** At-Risk VIPs. Top segment by revenue: **${cust.rfmSegments[0]?.segment}** (${sym}${cust.rfmSegments[0]?.revenue.toLocaleString()}).`,
       visualization: {
         type: 'bar',
         title: 'Customer RFM Segments by Revenue',
         xKey: 'segment',
         series: [{ dataKey: 'revenue', label: 'Revenue' }],
         valueFormat: 'currency',
+        currencySymbol: sym,
         data: cust.rfmSegments
       },
       table: { columns: ['customerName', 'segment', 'frequency', 'recencyDays', 'monetary'], rows: cust.topCustomers.slice(0, 12) },
@@ -741,7 +801,7 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
     const ops = await computeOperationsEfficiency(ctx)
     if (!ops.supported) return null
     const bits = []
-    if (ops.inventory.available) bits.push(`**Inventory**: ${ops.inventory.summary.stockoutRiskCount} stockout-risk SKU(s), ${ops.inventory.summary.overstockCount} overstocked ($${ops.inventory.summary.totalStockValue.toLocaleString()} total stock value).`)
+    if (ops.inventory.available) bits.push(`**Inventory**: ${ops.inventory.summary.stockoutRiskCount} stockout-risk SKU(s), ${ops.inventory.summary.overstockCount} overstocked (${sym}${ops.inventory.summary.totalStockValue.toLocaleString()} total stock value).`)
     if (ops.bottlenecks.available) bits.push(`**Cycle Time**: Avg ${ops.bottlenecks.summary.avgCycleTimeDays ?? 'N/A'} days (P90: ${ops.bottlenecks.summary.p90CycleTimeDays ?? 'N/A'} days, SLA breach rate: ${ops.bottlenecks.summary.slaBreachPct ?? 0}%).`)
     if (ops.qualityEfficiency.available) bits.push(`**Waste/Defects**: ${ops.qualityEfficiency.summary.ratePct}% rate across ${ops.qualityEfficiency.summary.totalWasteOrDefects} units.`)
     const chartData = ops.bottlenecks.supplierPerformance.length > 0
@@ -774,14 +834,15 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
       const rows = opps.opportunities.map((o) => ({ type: o.type, title: o.title, estimatedMonthlyUpside: o.estimatedMonthlyUpside, evidence: o.evidence }))
       return {
         answer: opps.opportunities.length > 0
-          ? `Found **${opps.totalOpportunities}** growth/margin opportunities totaling **$${opps.totalEstimatedUpside.toLocaleString()}** estimated upside. Top opportunity: **${opps.opportunities[0].title}** — ${opps.opportunities[0].evidence}`
+          ? `Found **${opps.totalOpportunities}** growth/margin opportunities totaling **${sym}${opps.totalEstimatedUpside.toLocaleString()}** estimated upside. Top opportunity: **${opps.opportunities[0].title}** — ${opps.opportunities[0].evidence}`
           : 'No clear uncaptured margin or cross-sell gaps detected in the current dataset.',
         visualization: rows.length > 0 ? {
           type: 'bar',
           title: 'Estimated Upside by Opportunity',
           xKey: 'title',
-          series: [{ dataKey: 'estimatedMonthlyUpside', label: 'Estimated Upside ($)' }],
+          series: [{ dataKey: 'estimatedMonthlyUpside', label: `Estimated Upside (${sym})` }],
           valueFormat: 'currency',
+          currencySymbol: sym,
           data: rows
         } : null,
         table: rows.length > 0 ? { columns: ['type', 'title', 'estimatedMonthlyUpside', 'evidence'], rows } : null,
@@ -791,13 +852,14 @@ async function runIntentAnalyticalEngine(intent, ctx, req) {
     const plan = await generatePrescriptivePlan({ req, financial, rootCause, anomalies, customerIntel, operations, opportunities: opps })
     const rows = plan.actions.map((a) => ({ priority: a.priority, area: a.area, title: a.title, estimatedImpact: a.estimatedImpact, action: a.action }))
     return {
-      answer: `${plan.executiveSummary}\n\n` + plan.actions.slice(0, 4).map((a, i) => `${i + 1}. **[${a.priority}] ${a.title}** (~$${a.estimatedImpact.toLocaleString()} impact): ${a.action}`).join('\n'),
+      answer: `${plan.executiveSummary}\n\n` + plan.actions.slice(0, 4).map((a, i) => `${i + 1}. **[${a.priority}] ${a.title}** (~${sym}${a.estimatedImpact.toLocaleString()} impact): ${a.action}`).join('\n'),
       visualization: rows.length > 0 ? {
         type: 'bar',
         title: 'Prioritized Actions by Estimated Impact',
         xKey: 'title',
-        series: [{ dataKey: 'estimatedImpact', label: 'Estimated Impact ($)' }],
+        series: [{ dataKey: 'estimatedImpact', label: `Estimated Impact (${sym})` }],
         valueFormat: 'currency',
+        currencySymbol: sym,
         data: rows
       } : null,
       table: rows.length > 0 ? { columns: ['priority', 'area', 'title', 'estimatedImpact', 'action'], rows } : null,
@@ -1012,6 +1074,7 @@ Respond ONLY with a single valid JSON object (no markdown fences, no extra text)
 
 Rules:
 - NEVER invent table or column names. Use ONLY columns listed in LIVE DATABASE TABLES.
+- NEVER add arbitrary date/year filters (such as current year 2026 or date('now')) unless the user explicitly asked for a specific period that exists in the dataset.
 - Match string filter values to the casing/format visible in Sample rows (or use LOWER(col) LIKE '%val%').
 - If the user asks a follow-up ("filter that", "top 5", "break down by month", "compare with..."), refine Previous SQL using DISCOVERED TABLE RELATIONSHIPS when joining.
 - Aggregate metrics cleanly (SUM, COUNT, AVG) with clear snake_case aliases (e.g. total_revenue, order_count).
@@ -1110,16 +1173,24 @@ User Question: ${query}`
         break
       }
 
+      let retryReason = null
       if (!check.valid) {
         sqlError = check.error || 'Generated query failed read-only validation.'
+        retryReason = sqlError
       } else {
         try {
-          rows = await executeReadOnlyForTarget(target, check.sql, [], 200)
+          const attemptRows = await executeReadOnlyForTarget(target, check.sql, [], 200)
+          rows = attemptRows
           executedSql = check.sql
           sqlError = null
-          break
+          if (rows.length > 0 || attempt >= maxRetries || !llm || !llmReachable) {
+            break
+          }
+          // Query ran without syntax error but returned 0 rows — give LLM one chance to relax/fix overly strict filters
+          retryReason = 'The query executed without error, but returned 0 rows. Re-check WHERE/HAVING filters, date ranges (do not assume 2026 if data is from 2025 or earlier), and exact column names/values from Sample rows.'
         } catch (execErr) {
           sqlError = execErr.message
+          retryReason = sqlError
         }
       }
 
@@ -1131,8 +1202,8 @@ ${schemaPrompt}
 You previously generated this query:
 ${candidateSql}
 
-However, it resulted in this error:
-${sqlError}
+However, it resulted in this issue:
+${retryReason}
 
 Fix the SQL query and return ONLY a valid read-only SELECT (or WITH ... SELECT) query, or NO_SQL if no query is needed.
 Do NOT wrap it in markdown code blocks or add explanations.
@@ -1304,6 +1375,29 @@ Query Execution Results (${rows.length} row(s) returned, showing up to 40): ${re
     } catch {
       answer = summarizeRowsDeterministically(query, rows, visualization)
     }
+  } else if (llm && llmReachable && executedSql && rows.length === 0) {
+    try {
+      const zeroResp = await llm.chat.completions.create({
+        model: llm.modelName,
+        temperature: 0.2,
+        max_tokens: 450,
+        messages: [
+          {
+            role: 'system',
+            content: `You are a Business Intelligence Data Analyst assistant.
+The SQL query below executed cleanly against the database but returned 0 rows.
+Explain concisely what was checked, why no matching rows were found based on the query/schema, and suggest a helpful follow-up if appropriate.
+Executed SQL: ${executedSql}
+Schema Context:
+${schemaPrompt.slice(0, 2000)}`
+          },
+          { role: 'user', content: String(query) }
+        ]
+      })
+      answer = zeroResp.choices?.[0]?.message?.content?.trim() || summarizeRowsDeterministically(query, rows, visualization)
+    } catch {
+      answer = summarizeRowsDeterministically(query, rows, visualization)
+    }
   } else {
     answer = summarizeRowsDeterministically(query, rows, visualization)
   }
@@ -1356,7 +1450,7 @@ Query Execution Results (${rows.length} row(s) returned, showing up to 40): ${re
       relationshipsCount: relationships.length
     },
     relationships: relationships.slice(0, 10),
-    confidence: executedSql ? (usedHeuristic ? 0.78 : 0.96) : sqlError ? 0.25 : 0.86,
+    confidence: executedSql ? (usedHeuristic ? 0.78 : rows.length === 0 ? 0.76 : 0.96) : sqlError ? 0.25 : 0.86,
     provider: usedHeuristic ? 'heuristic' : llm?.provider ? `${llm.provider} (${llm.modelName})` : 'heuristic'
   })
   } finally {
