@@ -59,20 +59,65 @@ function classifyColsFromSchema(table) {
   return { dateCols, numericCols, textCols }
 }
 
+function isPublicHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const host = (parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\.|^10\.|^192\.168\.|^169\.254\.|^0\.|^::1$|^fc|^fd/i.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function buildDomainMarketQuery({ sourceName = '', tableName = '', topicWords = [] }) {
+  const cleanSource = String(sourceName || '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim()
+  const cleanTable = String(tableName || '').replace(/[_-]+/g, ' ').trim()
+  const segmentSample = topicWords
+    .map((w) => String(w || '').trim())
+    .filter((w) => w && w.length >= 2 && w.length <= 40)
+    .slice(0, 2)
+    .join(' ')
+  const subject = [cleanSource || cleanTable, segmentSample].filter(Boolean).join(' ')
+  return `${subject || 'business sales'} industry market trends benchmark 2025 2026`.slice(0, 320)
+}
+
 /**
  * Execute live external market search ONLY when a real search provider is configured.
  * Never returns invented or synthetic external citations.
  */
-export async function fetchExternalMarketResearch({ query, overrideKey = null, overrideProvider = null }) {
+export async function fetchExternalMarketResearch({
+  query,
+  overrideKey = null,
+  overrideProvider = null,
+  searchDepth = 'basic',
+  topic = 'news',
+  timeRange = ''
+}) {
   const tavilyKey = overrideProvider === 'tavily' && overrideKey ? overrideKey : process.env.TAVILY_API_KEY
   const serperKey = overrideProvider === 'serper' && overrideKey ? overrideKey : process.env.SERPER_API_KEY
   const braveKey = overrideProvider === 'brave' && overrideKey ? overrideKey : process.env.BRAVE_API_KEY
   const customSearchUrl = process.env.MARKET_SEARCH_URL || null
 
-  const cleanQuery = String(query || '').trim().slice(0, 160)
+  const cleanQuery = String(query || '').trim().slice(0, 380)
   if (!cleanQuery) {
     return { status: 'not_configured', message: 'External research not fetched — no market topic generated.', findings: [] }
   }
+
+  const validDepth = ['basic', 'advanced', 'fast'].includes(searchDepth) ? searchDepth : 'basic'
+  const validTopic = ['news', 'general', 'finance'].includes(topic) ? topic : 'news'
+  const validRange = ['day', 'week', 'month', 'year'].includes(timeRange) ? timeRange : null
 
   try {
     if (customSearchUrl) {
@@ -97,28 +142,42 @@ export async function fetchExternalMarketResearch({ query, overrideKey = null, o
     }
 
     if (tavilyKey) {
+      const tavilyBody = {
+        query: cleanQuery,
+        search_depth: validDepth,
+        topic: validTopic,
+        max_results: 6,
+        include_answer: true
+      }
+      if (validRange) tavilyBody.time_range = validRange
+
       const res = await axios.post(
         'https://api.tavily.com/search',
+        tavilyBody,
         {
-          api_key: tavilyKey,
-          query: cleanQuery,
-          search_depth: 'basic',
-          topic: 'news',
-          max_results: 5
-        },
-        { timeout: 12000 }
+          headers: {
+            Authorization: `Bearer ${tavilyKey}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 18000
+        }
       )
       const items = Array.isArray(res.data?.results) ? res.data.results : []
       return {
         status: items.length > 0 ? 'verified' : 'empty',
-        provider: 'Tavily Search API',
+        provider: `Tavily Search API (${validDepth} / ${validTopic})`,
         queryUsed: cleanQuery,
+        answer: res.data?.answer ? String(res.data.answer).trim() : null,
+        searchDepth: validDepth,
+        topic: validTopic,
+        timeRange: validRange,
         findings: items.map((r) => ({
           title: r.title,
           url: r.url,
           source: r.url ? new URL(r.url).hostname : 'Tavily',
           publishedDate: r.published_date || 'Date not provided by source',
-          summary: String(r.content || '').slice(0, 320),
+          relevanceScore: typeof r.score === 'number' ? Number(r.score.toFixed(2)) : null,
+          summary: String(r.content || '').slice(0, 360),
           origin: 'verified_external_research'
         }))
       }
@@ -192,7 +251,10 @@ router.post('/trends/analyze', async (req, res) => {
     connectionId = null,
     tableName = null,
     marketQuery = null,
-    industryContext = null
+    industryContext = null,
+    searchDepth = 'basic',
+    topic = 'news',
+    timeRange = ''
   } = req.body || {}
 
   try {
@@ -367,14 +429,19 @@ router.post('/trends/analyze', async (req, res) => {
     const topicHint =
       marketQuery ||
       industryContext ||
-      (derivedTopicWords.length > 0
-        ? `${derivedTopicWords.slice(0, 2).join(' ')} retail ecommerce market trends benchmark 2025 2026`
-        : `${sourceMeta?.sourceName || primaryTable.name} market industry trends 2025 2026`)
+      buildDomainMarketQuery({
+        sourceName: sourceMeta?.sourceName || '',
+        tableName: primaryTable.name,
+        topicWords: derivedTopicWords
+      })
 
     const externalResearch = await fetchExternalMarketResearch({
       query: topicHint,
       overrideKey: req.headers['x-market-search-key'] || null,
-      overrideProvider: req.headers['x-market-search-provider'] || null
+      overrideProvider: req.headers['x-market-search-provider'] || null,
+      searchDepth,
+      topic,
+      timeRange
     })
 
     // 5. Generate clearly labeled Hypotheses & Recommendations
@@ -458,6 +525,76 @@ Strictly NEVER invent external statistics, publication dates, or URLs.`
   } catch (err) {
     console.error('Trend & Market Intelligence error:', err)
     return res.status(500).json({ error: err.message || 'Failed to compute trend and market intelligence.' })
+  }
+})
+
+/**
+ * Extract full cleaned evidence from verified external market URLs using Tavily Extract API.
+ */
+router.post('/trends/extract', async (req, res) => {
+  try {
+    const tavilyKey =
+      req.headers['x-market-search-provider'] === 'tavily' && req.headers['x-market-search-key']
+        ? String(req.headers['x-market-search-key']).trim()
+        : process.env.TAVILY_API_KEY
+
+    if (!tavilyKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'Tavily API key required for article extraction (configure TAVILY_API_KEY or pass a session Tavily key).'
+      })
+    }
+
+    const rawUrls = Array.isArray(req.body?.urls)
+      ? req.body.urls
+      : req.body?.url
+      ? [req.body.url]
+      : []
+
+    const safeUrls = rawUrls.filter(isPublicHttpUrl).slice(0, 5)
+    if (safeUrls.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least one valid public http/https URL is required.' })
+    }
+
+    const extractDepth = req.body?.extractDepth === 'advanced' ? 'advanced' : 'basic'
+    const focusQuery = String(req.body?.query || '').trim().slice(0, 240)
+
+    const body = {
+      urls: safeUrls,
+      extract_depth: extractDepth,
+      format: 'markdown'
+    }
+    if (focusQuery) {
+      body.query = focusQuery
+      body.chunks_per_source = 3
+    }
+
+    const response = await axios.post('https://api.tavily.com/extract', body, {
+      headers: {
+        Authorization: `Bearer ${tavilyKey}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 20000
+    })
+
+    const results = (response.data?.results || []).map((item) => ({
+      url: item.url,
+      rawContent: String(item.raw_content || '').slice(0, 6000)
+    }))
+
+    return res.json({
+      success: true,
+      provider: 'Tavily Extract API',
+      extractDepth,
+      results,
+      failedResults: response.data?.failed_results || []
+    })
+  } catch (err) {
+    console.error('Tavily Extract error:', err.response?.data || err.message)
+    return res.status(err.response?.status || 500).json({
+      success: false,
+      error: err.response?.data?.detail?.error || err.message || 'Failed to extract article content.'
+    })
   }
 })
 
