@@ -222,7 +222,7 @@ function isChronologicalDescending(values) {
 /**
  * Validate and auto-select the best visualization for real SQL output rows.
  */
-export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTitle }) {
+export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTitle, sql = '', defaultCurrencySymbol = '$' }) {
   if (!Array.isArray(rows) || rows.length === 0) {
     return { visualization: null, table: null }
   }
@@ -260,7 +260,7 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
 
   const qLower = String(query || '').toLowerCase()
   const wantsChartExplicitly = /\b(chart|plot|graph|visualiz|bar\s*chart|line\s*chart|pie\s*chart|donut|area\s*chart|histogram|diagram)\b/i.test(qLower)
-  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|scheme|bogo|buy\s*\d+\s*get\s*\d+|footfall|elasticity|strategy|how\s+can\s+i|how\s+do\s+i|should\s+i|meaning|definition|hello|hi|hey)\b/i.test(qLower)
+  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|if\s+i\s+(?:add|give|offer|apply|run|make|made|increase|raise|cut|reduce|drop)|scheme|bogo|buy\s*\d+\s*get\s*\d+|footfall|how\s+can\s+i|how\s+do\s+i|should\s+i|explain|meaning|definition|hello|hi|hey)\b/i.test(qLower)
   const isNaturalChartQuery = /\b(by\s+[a-z0-9_]+|trend|monthly|weekly|yearly|over\s+time|breakdown|distribution|compare|comparison|top\s+\d+|bottom\s+\d+|share|proportion|per\s+[a-z0-9_]+)\b/i.test(qLower)
   const aiRecommendedType = String(aiPlan?.recommendedChartType || '').toLowerCase()
 
@@ -407,14 +407,14 @@ export function selectAndValidateVisualization({ query, rows, aiPlan, defaultTit
       ? inferSeriesValueFormat(workingYKeys[0])
       : inferSeriesValueFormat(yKeys[0])
 
-  const allColNames = [...columns, ...workingYKeys].join(' ')
-  const currencySymbol = /(_inr|\binr\b|rupee|₹)/i.test(allColNames)
+  const currencyContext = [...columns, ...workingYKeys, String(sql || '')].join(' ')
+  const currencySymbol = /(_inr|\binr\b|rupee|₹)/i.test(currencyContext)
     ? '₹'
-    : /(_eur|\beur\b|€)/i.test(allColNames)
+    : /(_eur|\beur\b|€)/i.test(currencyContext)
       ? '€'
-      : /(_gbp|\bgbp\b|£)/i.test(allColNames)
+      : /(_gbp|\bgbp\b|£)/i.test(currencyContext)
         ? '£'
-        : '$'
+        : (defaultCurrencySymbol || '$')
 
   const visualization = {
     type: chartType,
@@ -1019,12 +1019,11 @@ router.post('/copilot-query', async (req, res) => {
   }
 
   const qLower = String(query || '').toLowerCase()
-  const isPureGreeting = /^(hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|ok|okay|who\s+are\s+you|what\s+can\s+you\s+do|help)[\s!?.]*$/i.test(String(query || '').trim())
-  const isPureSchemaOrGlossary =
-    /\b(what\s+tables|list\s+tables|show\s+schema|what\s+columns|describe\s+table|explain\s+the\s+schema|kpi\s+glossary|metric\s+definition)\b/i.test(qLower) &&
-    !/\b(top\s+\d+|highest|lowest|most|least|total|sum|avg|average|count|profit|revenue|sales|margin|by\s+)\b/i.test(qLower)
-  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|scheme|bogo|buy\s*\d+\s*get\s*\d+|footfall|elasticity|strategy|should\s+i|how\s+can\s+i|how\s+do\s+i)\b/i.test(qLower)
-  const allowNoSql = isPureGreeting || isPureSchemaOrGlossary || isAdvisoryOrWhatIf
+  const isAdvisoryOrWhatIf = /\b(what\s+if|suppose|if\s+i\s+(?:add|give|offer|apply|run|make|made|increase|raise|cut|reduce|drop)|scheme|bogo|buy\s*\d+\s*get\s*\d+|footfall|elasticity|strategy|should\s+i|how\s+can\s+i|how\s+do\s+i|explain|help|hello|hi|hey)\b/i.test(qLower)
+  const isPureGreetingOrMeta = /^(hi|hello|hey|thanks|thank you|good morning|good evening)\b/i.test(qLower.trim()) ||
+    /\b(what columns|which tables|describe schema|explain schema|how does this work)\b/i.test(qLower)
+  const isDataLookupQuery = !isAdvisoryOrWhatIf && !isPureGreetingOrMeta &&
+    /\b(top|bottom|highest|lowest|best|worst|most|least|identify|dentify|find|list|show|give|calculate|compute|rank|compare|total|sum|average|avg|count|how\s+many|how\s+much|which|who|what\s+(?:is|are|was|were)|revenue|sales|profit|profitability|margin|cost|price|quantity|orders|products|stores|customers|category|categories|brand|trend|monthly|weekly|daily|contribution|share)\b/i.test(qLower)
   const isSimpleHeuristicQuery = /\b(by\s+[a-z0-9_]+|trend|monthly|top\s+\d+|show\s+revenue|show\s+sales|show\s+total)\b/i.test(qLower) && !isAdvisoryOrWhatIf
 
   const dialect = target.dialect || 'SQLite'
@@ -1078,22 +1077,21 @@ Respond ONLY with a single valid JSON object (no markdown fences, no extra text)
 }
 
 Rules:
-- You HAVE live read-only SQL execution access and the backend WILL execute your SQL automatically. NEVER output tutorials, SQL recipes, or instructions telling the user what query to run.
-- For ANY question asking to identify, find, rank, compare, count, sum, average, or analyze actual data (e.g. "Identify the top 10 products..."), you MUST set needsSql=true and provide a valid SELECT query.
 - NEVER invent table or column names. Use ONLY columns listed in LIVE DATABASE TABLES.
 - NEVER add arbitrary date/year filters (such as current year 2026 or date('now')) unless the user explicitly asked for a specific period that exists in the dataset.
 - Match string filter values to the casing/format visible in Sample rows (or use LOWER(col) LIKE '%val%').
 - If the user asks a follow-up ("filter that", "top 5", "break down by month", "compare with..."), refine Previous SQL using DISCOVERED TABLE RELATIONSHIPS when joining.
 - Aggregate metrics cleanly (SUM, COUNT, AVG) with clear snake_case aliases (e.g. total_revenue, order_count).
 - For monthly/time trends in SQLite use substr(CAST(date_col AS TEXT), 1, 7) AS month (and appropriate dialect syntax otherwise), ordered chronologically ASC.
-- Set needsSql=false and recommendedChartType="none" ONLY for greetings, pure schema/glossary lookups, or hypothetical what-if strategy questions.
+- For greetings, pure schema/glossary explanations, or advisory/what-if strategy questions where SQL adds no value, set needsSql=false and recommendedChartType="none".
+- NEVER set needsSql=false for questions asking to identify, find, rank, list, or calculate metrics/records from the data (e.g. "top 10 products...", "most profitable", "total sales"). The user wants ACTUAL COMPUTED RESULTS from SQL, never a "how-to" SQL recipe or placeholder table.
 - Chart rule: ONLY recommend a chart ("bar", "line", "area", "pie") when the user explicitly asks for a chart/plot/graph OR the question asks for a multi-group aggregation/trend/comparison (e.g. "revenue by region", "monthly sales", "top 10 products"). Set recommendedChartType="none" for conversational Q&A, single-number lookups, and what-if/strategy questions unless a chart is explicitly requested.`
 
     try {
       const resp = await llm.chat.completions.create({
         model: llm.modelName,
         temperature: 0.1,
-        max_tokens: 1000,
+        max_tokens: 1200,
         messages: [
           { role: 'system', content: plannerPrompt },
           { role: 'user', content: String(query) }
@@ -1108,10 +1106,15 @@ Rules:
       llmErrorMsg = err.message
     }
 
-    // Focused raw-SQL recovery if JSON failed, SQL missing, OR planner mistakenly set needsSql=false on a real data question
-    const plannerImproperlySkippedSql = Boolean(aiPlan && aiPlan.needsSql === false && !aiPlan.sql && !allowNoSql)
-    if (llmReachable && (!aiPlan || !aiPlan.sql || plannerImproperlySkippedSql)) {
-      if (isAdvisoryOrWhatIf && !aiPlan?.sql) {
+    // Never allow a data lookup question to bail out with needsSql: false (which causes "how-to" SQL recipes)
+    if (llmReachable && aiPlan && aiPlan.needsSql === false && !aiPlan.sql && isDataLookupQuery) {
+      aiPlan = { ...aiPlan, needsSql: true, sql: null, recommendedChartType: undefined }
+    }
+
+    // Focused raw-SQL recovery (mirrors DBSense AI /api/rag-query) if JSON parsing failed or planner omitted SQL
+    if (llmReachable && (!aiPlan || (aiPlan.needsSql !== false && !aiPlan.sql))) {
+      if (isAdvisoryOrWhatIf) {
+        // Advisory / What-If questions do not require mandatory SQL when planner opted out or failed JSON
         aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
       } else {
         try {
@@ -1119,12 +1122,13 @@ Rules:
 ${schemaPrompt}
 ${followUpContext}${filterContext}
 
-Write a valid read-only ${dialect === 'MongoDB' ? 'SQL SELECT' : dialect} query so the backend can execute it and return the real data answer to the user's question.
+Write a valid read-only ${dialect === 'MongoDB' ? 'SQL SELECT' : dialect} query to answer the user's question directly with real database rows.
 Rules:
 - Return ONLY the raw SQL query string (SELECT or WITH ... SELECT).
-- NEVER write tutorials, explanations, or markdown code blocks.${allowNoSql ? '\n- Only return "NO_SQL" if this is purely a greeting or schema explanation.' : '\n- Do NOT return NO_SQL — this question requires querying the database.'}
+- The user wants ACTUAL RESULTS from running SQL—never tutorials or recipes.
+- Only return "NO_SQL" if the input is purely a greeting ("hi", "hello") or asks about schema metadata without needing data values.
+- Do NOT wrap in markdown code blocks or add explanations.
 - Use ONLY exact table and column names from LIVE DATABASE TABLES.
-- NEVER add arbitrary year/date filters (e.g. 2026) not requested by the user.
 
 Recent Chat History:
 ${historySnippet || 'None'}
@@ -1133,12 +1137,12 @@ User Question: ${query}`
           const sqlResp = await llm.chat.completions.create({
             model: llm.modelName,
             temperature: 0.1,
-            max_tokens: 700,
+            max_tokens: 800,
             messages: [{ role: 'user', content: rawSqlPrompt }]
           })
           const rawCandidate = (sqlResp.choices?.[0]?.message?.content || '').trim()
           const rawCheck = sanitizeAndValidateSelectSql(rawCandidate, 200)
-          if (rawCheck.noSql && allowNoSql) {
+          if (rawCheck.noSql && !isDataLookupQuery) {
             aiPlan = { ...(aiPlan || {}), needsSql: false, sql: null, recommendedChartType: 'none' }
           } else if (rawCheck.valid) {
             aiPlan = { ...(aiPlan || {}), needsSql: true, sql: rawCheck.sql }
@@ -1152,7 +1156,7 @@ User Question: ${query}`
     llmUnavailable = true
   }
 
-  const explicitNoSql = Boolean(allowNoSql && aiPlan && aiPlan.needsSql === false && !aiPlan.sql)
+  const explicitNoSql = Boolean(aiPlan && aiPlan.needsSql === false && !aiPlan.sql)
   const isAuthError = Boolean(llmErrorMsg && /401|invalid_api_key|api key|unauthorized|GROQ_API_KEY/i.test(llmErrorMsg))
 
   // Only use deterministic heuristic SQL when the LLM is unavailable/unconfigured AND the query is a direct SQL-compatible breakdown/trend
@@ -1275,7 +1279,9 @@ User Question: ${query}`
     query,
     rows,
     aiPlan,
-    defaultTitle: String(query).slice(0, 60)
+    defaultTitle: String(query).slice(0, 60),
+    sql: executedSql || '',
+    defaultCurrencySymbol: detectWorkspaceCurrencySymbol(ctx)
   })
 
   // 5. Grounded natural-language executive answer (DBSense AI synthesis parity)
@@ -1301,7 +1307,7 @@ User Question: ${query}`
 Use the provided context and computed dataset baseline to answer the user's question accurately and practically in clean Markdown.
 Rules:
 - Never fabricate historical figures; use ONLY numbers present in the Context or COMPUTED DATASET FINANCIAL BASELINE.
-- NEVER write SQL tutorials, step-by-step SQL recipes, or placeholder results (such as "SKUxxxx" or "xxx") telling the user how to run a query.
+- NEVER write SQL tutorials, "How to..." step-by-step recipes, or placeholder tables like "₹xxx,xxx.xx". Give direct, concrete answers.
 - For what-if / promotion / pricing scenarios (e.g., BOGO, discounts), compute the break-even unit/footfall math and profit impact explicitly using the dataset's actual margin and revenue figures, and clearly state any data limitations (e.g., if customer footfall elasticity isn't directly observed in historical sales).
 - Do NOT write Python/matplotlib code or ASCII charts unless the user asked for code.
 
