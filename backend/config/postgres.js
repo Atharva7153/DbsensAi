@@ -10,15 +10,20 @@ const { Pool } = pg
 let pool = null
 let schemaInitialized = false
 
+function getPostgresConnectionString() {
+  const url = (process.env.POSTGRES_URL || process.env.DATABASE_URL || '').trim()
+  return /^postgres(ql)?:\/\//i.test(url) ? url : ''
+}
+
 export function isPostgresConfigured() {
-  return Boolean(process.env.DATABASE_URL || process.env.POSTGRES_HOST)
+  return Boolean(getPostgresConnectionString() || process.env.POSTGRES_HOST)
 }
 
 export function getPostgresPool() {
   if (!isPostgresConfigured()) return null
   if (pool) return pool
 
-  const connectionString = process.env.DATABASE_URL
+  const connectionString = getPostgresConnectionString()
   pool = connectionString
     ? new Pool({
         connectionString,

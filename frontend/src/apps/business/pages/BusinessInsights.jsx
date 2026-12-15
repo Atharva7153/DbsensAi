@@ -28,6 +28,11 @@ export default function BusinessInsights() {
   const [searchProvider, setSearchProvider] = useState('tavily')
   const [searchApiKey, setSearchApiKey] = useState('')
   const [marketQuery, setMarketQuery] = useState('')
+  const [searchDepth, setSearchDepth] = useState('basic')
+  const [searchTopic, setSearchTopic] = useState('news')
+  const [timeRange, setTimeRange] = useState('month')
+  const [extractedByUrl, setExtractedByUrl] = useState({})
+  const [extractingUrl, setExtractingUrl] = useState(null)
 
   const runAnalysis = useCallback(async () => {
     setLoading(true)
@@ -45,7 +50,10 @@ export default function BusinessInsights() {
           sourceId: activeSourceId || undefined,
           sourceIds: selectedSourceIds,
           connectionId: activeConnectionId || undefined,
-          marketQuery: marketQuery.trim() || undefined
+          marketQuery: marketQuery.trim() || undefined,
+          searchDepth,
+          topic: searchTopic,
+          timeRange
         },
         { headers: extraHeaders, timeout: 45000 }
       )
@@ -55,7 +63,48 @@ export default function BusinessInsights() {
     } finally {
       setLoading(false)
     }
-  }, [activeSourceId, selectedSourceIds, activeConnectionId, marketQuery, searchApiKey, searchProvider])
+  }, [activeSourceId, selectedSourceIds, activeConnectionId, marketQuery, searchApiKey, searchProvider, searchDepth, searchTopic, timeRange])
+
+  const handleExtractArticle = async (url) => {
+    if (!url || extractingUrl) return
+    if (extractedByUrl[url]) {
+      setExtractedByUrl((prev) => {
+        const next = { ...prev }
+        delete next[url]
+        return next
+      })
+      return
+    }
+    setExtractingUrl(url)
+    try {
+      const extraHeaders = buildApiHeaders()
+      if (searchApiKey.trim()) {
+        extraHeaders['x-market-search-key'] = searchApiKey.trim()
+        extraHeaders['x-market-search-provider'] = searchProvider
+      }
+      const resp = await apiPost(
+        '/api/business/trends/extract',
+        {
+          url,
+          query: report?.externalResearch?.queryUsed || marketQuery || '',
+          extractDepth: searchDepth === 'advanced' ? 'advanced' : 'basic'
+        },
+        { headers: extraHeaders, timeout: 25000 }
+      )
+      const first = resp.data?.results?.[0]
+      setExtractedByUrl((prev) => ({
+        ...prev,
+        [url]: first?.rawContent || 'No extractable article body returned by source.'
+      }))
+    } catch (err) {
+      setExtractedByUrl((prev) => ({
+        ...prev,
+        [url]: `Extract unavailable: ${err.response?.data?.error || err.message}`
+      }))
+    } finally {
+      setExtractingUrl(null)
+    }
+  }
 
   useEffect(() => {
     runAnalysis()
@@ -144,6 +193,45 @@ export default function BusinessInsights() {
               />
             </div>
           </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div>
+              <label className="block text-gray-400 mb-1">Tavily Topic Index</label>
+              <select
+                value={searchTopic}
+                onChange={(e) => setSearchTopic(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-3 py-2 text-white"
+              >
+                <option value="news">Industry News</option>
+                <option value="finance">Finance &amp; Macro</option>
+                <option value="general">General Web Research</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-gray-400 mb-1">Search Depth</label>
+              <select
+                value={searchDepth}
+                onChange={(e) => setSearchDepth(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-3 py-2 text-white"
+              >
+                <option value="basic">Basic (Fast &amp; Balanced)</option>
+                <option value="advanced">Advanced (High-Precision Snippets)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-gray-400 mb-1">Freshness Window</label>
+              <select
+                value={timeRange}
+                onChange={(e) => setTimeRange(e.target.value)}
+                className="w-full bg-dark-800/60 border border-white/15 rounded-lg px-3 py-2 text-white"
+              >
+                <option value="">Any Time</option>
+                <option value="day">Past 24 Hours</option>
+                <option value="week">Past Week</option>
+                <option value="month">Past Month</option>
+                <option value="year">Past Year</option>
+              </select>
+            </div>
+          </div>
           <button onClick={runAnalysis} className="button-primary px-4 py-1.5 text-xs font-bold">
             Run Combined Internal + External Analysis
           </button>
@@ -224,27 +312,62 @@ export default function BusinessInsights() {
               </div>
 
               {report.externalResearch?.findings?.length > 0 ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {report.externalResearch.findings.map((ext, idx) => (
-                    <div key={idx} className="card p-5 border border-sky-500/25 bg-dark-900/70 space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="font-semibold text-sky-500">{ext.source}</span>
-                        <span className="text-gray-400">Published: {ext.publishedDate}</span>
+                <div className="space-y-4">
+                  {report.externalResearch?.answer && (
+                    <div className="card p-4 border border-sky-500/30 bg-sky-500/10 space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-bold uppercase text-sky-400">
+                        <span>Tavily Live Web Synthesis</span>
+                        {report.externalResearch.queryUsed && (
+                          <span className="font-normal text-gray-400 truncate max-w-md">
+                            Query: {report.externalResearch.queryUsed}
+                          </span>
+                        )}
                       </div>
-                      <h3 className="text-sm font-bold text-white">{ext.title}</h3>
-                      <p className="text-xs text-gray-300 leading-relaxed">{ext.summary}</p>
-                      {ext.url && (
-                        <a
-                          href={ext.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline font-semibold pt-1"
-                        >
-                          Original Source <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
+                      <p className="text-xs text-gray-200 leading-relaxed">{report.externalResearch.answer}</p>
                     </div>
-                  ))}
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {report.externalResearch.findings.map((ext, idx) => (
+                      <div key={idx} className="card p-5 border border-sky-500/25 bg-dark-900/70 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-sky-500">{ext.source}</span>
+                          <span className="text-gray-400">Published: {ext.publishedDate}</span>
+                        </div>
+                        <h3 className="text-sm font-bold text-white">{ext.title}</h3>
+                        <p className="text-xs text-gray-300 leading-relaxed">{ext.summary}</p>
+                        {ext.url && (
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <a
+                              href={ext.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-xs text-primary hover:underline font-semibold"
+                            >
+                              Original Source <ExternalLink className="w-3 h-3" />
+                            </a>
+                            <button
+                              onClick={() => handleExtractArticle(ext.url)}
+                              disabled={extractingUrl === ext.url}
+                              className="text-[11px] px-2.5 py-1 rounded border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 font-semibold flex items-center gap-1"
+                            >
+                              {extractingUrl === ext.url ? (
+                                <><Loader2 className="w-3 h-3 animate-spin" /> Extracting...</>
+                              ) : extractedByUrl[ext.url] ? (
+                                'Hide Extract'
+                              ) : (
+                                'Deep Extract Article'
+                              )}
+                            </button>
+                          </div>
+                        )}
+                        {ext.url && extractedByUrl[ext.url] && (
+                          <div className="mt-2 p-3 rounded-lg bg-dark-800/80 border border-white/10 max-h-48 overflow-y-auto text-[11px] text-gray-300 whitespace-pre-wrap leading-relaxed">
+                            {extractedByUrl[ext.url]}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ) : (
                 <div className="card p-5 border border-dashed border-white/15 bg-dark-900/50 flex flex-wrap items-center justify-between gap-3">
